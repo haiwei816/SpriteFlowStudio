@@ -1,0 +1,671 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SpriteFlow Studio · 2D 游戏动作素材工作台</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <div>
+        <h1>SpriteFlow Studio</h1>
+        <p class="subtitle">单图立绘 → Google Flow / Veo 视频 → 绿幕 AI 抠图 → Godot / Unity / UE 序列帧</p>
+      </div>
+    </div>
+
+    <div class="topbar-controls">
+      <select id="projectSelect" title="选择角色项目"></select>
+      <button id="btnNewProject" class="btn btn-primary">+ 新建角色</button>
+      <button id="btnDeleteProject" class="btn btn-ghost" title="删除当前项目">删除</button>
+      <button id="btnOpenSettings" class="btn btn-outline">⚙ API / 引擎设置</button>
+    </div>
+  </header>
+
+  <nav class="step-tabs">
+    <button class="tab-btn active" data-tab="step1">1. 立绘预处理 &amp; Flow 提示词</button>
+    <button class="tab-btn" data-tab="step2">2. 视频导入 &amp; 绿幕/特效抠图</button>
+    <button class="tab-btn" data-tab="step3">3. 选帧 · 遮罩精修 · 键盘试玩</button>
+    <button class="tab-btn" data-tab="step4">4. 导出 &amp; MultiMesh 合图</button>
+    <button class="tab-btn" data-tab="step5">5. 立牌 / 图标批处理</button>
+    <button class="tab-btn" data-tab="step6">6. 2D 拆件骨骼绑定</button>
+  </nav>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <main class="container">
+    <!-- STEP 1 -->
+    <section id="tab-step1" class="tab-panel active">
+      <div class="card" style="margin-bottom: 16px;">
+        <h2>0. 角色立绘出图（Google Flow · Banana 3 提示词 / 预留 API）</h2>
+        <p class="hint">先在 Google Flow 中用 <b>Banana 3</b> 生成规范的 2D 纯色背景角色立绘（或基于现有立绘改姿势关键帧），再下载到下方进行 1024×1024 留白对齐与 Veo 生视频。</p>
+
+        <div class="grid-2">
+          <div>
+            <div class="grid-2-compact">
+              <div class="form-row">
+                <label>出图模式</label>
+                <select id="charPromptMode">
+                  <option value="base_idle" selected>从零生成基准角色立绘</option>
+                  <option value="keyframe_pose">基于参考图改动作关键帧 (Pose)</option>
+                  <option value="parts_sheet">生成 2D 骨骼拆件平铺图 (《饥荒》风)</option>
+                  <option value="icon_or_prop">生成 128×128 图标 / 静态立牌</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label>画风预设</label>
+                <select id="charArtStyle">
+                  <option value="anime_cel" selected>日系赛璐璐 / 动漫手绘</option>
+                  <option value="brewland_paper">《酒的世界》暖色纸片墨线风</option>
+                  <option value="dont_starve_paper">《饥荒》手绘纸片 / 墨线剪纸风</option>
+                  <option value="hand_painted">2D 厚涂插画风</option>
+                  <option value="chibi_2d">Q 版二头身萌系</option>
+                  <option value="dark_fantasy">暗黑哥特 / 银河城风</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <label>镜头视角与朝向</label>
+              <select id="charCameraView">
+                <option value="side_right" selected>横版侧面 · 朝右 (平台/动作推荐)</option>
+                <option value="front_facing">正对屏幕 · 纸片人正面 (饥荒/2.5D 推荐)</option>
+                <option value="side_left">横版侧面 · 朝左</option>
+                <option value="isometric">45° 斜视角 (2.5D)</option>
+                <option value="top_down">俯视角 (Top-Down)</option>
+              </select>
+            </div>
+
+            <div class="form-row">
+              <label>角色外观描述（英文更稳，也支持简短英文关键词）</label>
+              <input type="text" id="charDescInput" placeholder="例：silver-haired agile ranger girl, teal cloak, short twin daggers, leather boots" />
+            </div>
+
+            <div id="charPoseRow" class="form-row hidden">
+              <label>目标关键帧姿势（仅“改动作关键帧”模式生效）</label>
+              <input type="text" id="charPoseDesc" placeholder="例：mid-air upward jump pose with knees bent and cloak billowing" />
+            </div>
+
+            <div class="btn-row">
+              <button id="btnBuildCharPrompt" class="btn btn-outline">刷新出图提示词</button>
+              <button id="btnCopyCharPrompt" class="btn btn-primary">一键复制给 Flow Banana 3</button>
+              <button id="btnApiGenerateChar" class="btn btn-outline" title="需先在设置中填写 Gemini API Key">预留：Gemini 图像 API 一键出图</button>
+              <span id="charApiStatus" class="status-text"></span>
+            </div>
+          </div>
+
+          <div>
+            <div class="form-row">
+              <label>可直接粘贴到 Google Flow (Banana 3) 的英文提示词</label>
+              <textarea id="charPromptOutput" rows="5"></textarea>
+            </div>
+            <ul id="charPromptTips" class="tips-list"></ul>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>角色立绘预处理（防出画构图）</h2>
+          <p class="hint">自动提取角色主体并缩放到 ≤ 512px，放进 1024×1024 纯色幕布，默认上方留 2/3 空间给跳跃/挥砍动作。</p>
+
+          <div class="form-row">
+            <label>上传角色立绘 (PNG/JPG)</label>
+            <input type="file" id="refFileInput" accept="image/*" />
+          </div>
+
+          <div class="grid-2-compact">
+            <div class="form-row">
+              <label>幕布颜色</label>
+              <select id="prepBackdrop">
+                <option value="green" selected>绿幕 (#00FF00 · 推荐)</option>
+                <option value="magenta">品红幕 (#FF00FF · 绿色角色用)</option>
+                <option value="blue">蓝幕 (#0047FF)</option>
+                <option value="white">纯白底 (#FFFFFF)</option>
+                <option value="black">纯黑底 (#000000 · 特效发光用)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>非透明图自动去背</label>
+              <select id="prepMattingMode">
+                <option value="ai_only" selected>AI (isnet-anime)</option>
+                <option value="chroma">快速纯色去背</option>
+                <option value="off">不去背（已是透明图）</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>画布尺寸 (px)</label>
+              <input type="number" id="prepCanvasSize" value="1024" min="512" max="2048" step="128" />
+            </div>
+            <div class="form-row">
+              <label>角色最大边长 (px)</label>
+              <input type="number" id="prepMaxChar" value="512" min="128" max="1024" step="32" />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label>上方留白比例：<span id="prepTopRatioVal">67%</span>（越大越适合跳跃）</label>
+            <input type="range" id="prepTopRatio" min="0.3" max="0.85" step="0.01" value="0.67" />
+          </div>
+
+          <div class="btn-row">
+            <button id="btnRunPreprocess" class="btn btn-primary">生成预处理参考图</button>
+            <a id="btnDownloadPreprocessed" class="btn btn-outline disabled" download="preprocessed_reference.png">下载参考图给 Flow</a>
+          </div>
+
+          <div class="preview-pair">
+            <div>
+              <div class="mini-label">原始立绘</div>
+              <div class="img-box checkerboard"><img id="imgRawRef" alt="原始立绘" /></div>
+            </div>
+            <div>
+              <div class="mini-label">预处理绿幕图 (传给 Flow)</div>
+              <div class="img-box checkerboard"><img id="imgPrepRef" alt="预处理参考图" /></div>
+            </div>
+          </div>
+          <div id="prepMetaInfo" class="meta-bar"></div>
+        </div>
+
+        <div class="card">
+          <h2>Google Flow 提示词生成器 &amp; 预留 API 调用</h2>
+
+          <div class="grid-2-compact">
+            <div class="form-row">
+              <label>动作预设</label>
+              <select id="promptActionType">
+                <option value="idle">待机 (Idle)</option>
+                <option value="walk">行走 (Walk)</option>
+                <option value="paper_walk">纸片人摇摆走路 (饥荒风 · 正面推荐)</option>
+                <option value="run">奔跑 (Run)</option>
+                <option value="jump">跳跃 (Jump)</option>
+                <option value="attack">攻击 (Attack)</option>
+                <option value="hit">受击 (Hit)</option>
+                <option value="vfx_fire_burst">特效 · 酒精爆燃蘑菇云 (VFX)</option>
+                <option value="vfx_ice_shatter">特效 · 冰霜碎冰炸裂 (VFX)</option>
+                <option value="vfx_poison_bubble">特效 · 发酵毒烟气泡 (VFX)</option>
+                <option value="vfx_steam">特效 · 高温蒸汽团 (VFX)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>循环模式</label>
+              <select id="promptLoopMode">
+                <option value="auto" selected>按动作自动决定</option>
+                <option value="loop">强制首尾循环</option>
+                <option value="once">单次动作</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label>自定义动作描述（可选，支持中/英文）</label>
+            <input type="text" id="promptCustomDesc" placeholder="例：挥舞大剑向前劈砍，披风随动作飘动" />
+          </div>
+
+          <div class="btn-row">
+            <button id="btnBuildPrompt" class="btn btn-outline">刷新提示词</button>
+            <button id="btnCopyPrompt" class="btn btn-primary">一键复制 Flow 提示词</button>
+          </div>
+
+          <div class="form-row">
+            <label>可直接粘贴到 Google Flow 的英文提示词</label>
+            <textarea id="promptOutput" rows="6"></textarea>
+          </div>
+
+          <ul id="promptTips" class="tips-list"></ul>
+
+          <div class="divider"></div>
+          <h3>预留：视频 API 一键生成（可选）</h3>
+          <p class="hint">默认走路线 B（在 Google Flow 网页端生成后下载 MP4 到步骤 2 导入）。如果你在「API 设置」中配置了 Gemini Veo API Key 或自定义服务 URL，也可以直接在这里一键调用。</p>
+
+          <div class="grid-2-compact">
+            <div class="form-row">
+              <label>视频生成提供方</label>
+              <select id="apiProviderSelect"></select>
+            </div>
+            <div class="form-row">
+              <label>目标动作名</label>
+              <input type="text" id="apiActionName" value="idle" />
+            </div>
+          </div>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="apiUseEndFrame" checked />
+            将预处理参考图同时设为尾帧（推荐：循环动作天然闭合）
+          </label>
+          <div class="btn-row" style="margin-top: 10px;">
+            <button id="btnApiGenerate" class="btn btn-outline">通过预留 API 生成视频</button>
+            <span id="apiJobStatus" class="status-text"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STEP 2 -->
+    <section id="tab-step2" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>导入 Flow 绿幕视频 &amp; 拆帧抠图</h2>
+
+          <div class="form-row">
+            <label>已有动作快速切换</label>
+            <div id="actionChips" class="chip-row"></div>
+          </div>
+
+          <div class="grid-2-compact">
+            <div class="form-row">
+              <label>动作名称 (用于 Godot 动画名)</label>
+              <input type="text" id="vidActionName" value="idle" placeholder="idle / walk / jump / attack" />
+            </div>
+            <div class="form-row">
+              <label>选择 / 拖入 MP4 视频</label>
+              <input type="file" id="vidFileInput" accept="video/*" />
+            </div>
+          </div>
+
+          <div class="grid-2-compact">
+            <div class="form-row">
+              <label>抠图引擎（无独显 CPU 优化）</label>
+              <select id="mattingMode">
+                <option value="hybrid" selected>AI (isnet-anime) + 绿幕联合（推荐）</option>
+                <option value="chroma">纯绿幕色键（零下载 · CPU 秒出）</option>
+                <option value="ai_only">纯 AI (isnet-anime · 适合非纯色背景)</option>
+                <option value="vfx_luma">特效黑底提 Alpha (vfx_luma · 保留半透明发光)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>AI 抠图模型</label>
+              <select id="mattingAiModel">
+                <option value="isnet-anime" selected>isnet-anime（动漫/手绘推荐）</option>
+                <option value="u2net">u2net（通用）</option>
+                <option value="u2net_human_seg">u2net_human_seg（写实人像）</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>幕布识别颜色</label>
+              <select id="mattingKeyColor">
+                <option value="auto" selected>自动采样四角背景色（推荐）</option>
+                <option value="green">强制绿幕</option>
+                <option value="magenta">强制品红幕</option>
+                <option value="blue">强制蓝幕</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>抽帧帧率 (FPS) / 最大帧数</label>
+              <div class="inline-pair">
+                <input type="number" id="vidTargetFps" value="12" min="2" max="30" step="1" title="抽帧帧率" />
+                <input type="number" id="vidMaxFrames" value="20" min="2" max="96" step="1" title="最大帧数" />
+              </div>
+            </div>
+            <div class="form-row">
+              <label>时间段裁剪 (秒：起 / 止，0=不限)</label>
+              <div class="inline-pair">
+                <input type="number" id="vidStartSec" value="0" min="0" step="0.1" />
+                <input type="number" id="vidEndSec" value="0" min="0" step="0.1" />
+              </div>
+            </div>
+            <div class="form-row">
+              <label>边缘收缩/扩张 (px)</label>
+              <input type="number" id="mattingErode" value="0" min="-3" max="4" step="1" />
+            </div>
+          </div>
+
+          <label class="checkbox-inline" style="margin-bottom:8px;">
+            <input type="checkbox" id="mattingDenoiseSpecks" checked />
+            开启背景孤立噪点清理（若纸片细黑描边被误啃掉请取消勾选）
+          </label>
+
+          <div class="form-row">
+            <label>抽帧方式（长视频防跳帧 / 自动截取单个动作周期）</label>
+            <select id="vidSamplingMode">
+              <option value="auto_loop" selected>全局最优无缝循环（自动避开起步过渡，搜索首尾最连贯的稳态周期 · 推荐）</option>
+              <option value="consecutive_fps">按设定 FPS 从起始时间连续截取</option>
+              <option value="uniform_span">全时段均匀抽帧</option>
+            </select>
+          </div>
+
+          <div class="grid-3-compact">
+            <div class="form-row">
+              <label>绿幕灵敏度: <span id="valChromaSens">0.45</span></label>
+              <input type="range" id="mattingSensitivity" min="0.1" max="0.85" step="0.02" value="0.45" />
+            </div>
+            <div class="form-row">
+              <label>边缘羽化: <span id="valChromaSoft">0.18</span></label>
+              <input type="range" id="mattingSoftness" min="0.04" max="0.45" step="0.02" value="0.18" />
+            </div>
+            <div class="form-row">
+              <label>去绿溢强度: <span id="valDespill">0.85</span></label>
+              <input type="range" id="mattingDespill" min="0" max="1" step="0.05" value="0.85" />
+            </div>
+          </div>
+
+          <div class="btn-row">
+            <button id="btnUploadVideo" class="btn btn-primary">上传视频并开始抠图拆帧</button>
+            <button id="btnRematte" class="btn btn-outline">用新参数重新抠当前视频</button>
+          </div>
+          <p class="hint" style="margin-top:8px;">首次使用 AI 模式会自动下载约 176MB 的 `isnet-anime` ONNX 模型（仅首次较慢）；想先秒看效果可先选「纯绿幕色键」。</p>
+          <div id="videoProcessMeta" class="meta-bar"></div>
+        </div>
+
+        <div class="card">
+          <h2>当前导入视频预览</h2>
+          <video id="videoPreview" controls loop playsinline class="video-player"></video>
+          <div class="mini-label" style="margin-top:12px;">最近抠图结果速览（点击进入步骤 3 精细修边与试玩）</div>
+          <div id="quickFrameStrip" class="quick-strip"></div>
+          <div class="btn-row" style="margin-top:12px;">
+            <button id="btnGoStep3" class="btn btn-primary">前往步骤 3：选帧与精修 →</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STEP 3 -->
+    <section id="tab-step3" class="tab-panel">
+      <div class="grid-workbench">
+        <div class="card">
+          <div class="card-header-row">
+            <h2>序列帧筛选（当前动作：<span id="lblCurrentAction">-</span>）</h2>
+            <div class="btn-row">
+              <button id="btnSelectAll" class="btn btn-sm btn-outline">全选</button>
+              <button id="btnSelectEvery2" class="btn btn-sm btn-outline">隔帧抽选</button>
+              <button id="btnDropLast" class="btn btn-sm btn-outline" title="首尾同图循环时去掉重复尾帧">去重尾帧</button>
+              <button id="btnSaveSelection" class="btn btn-sm btn-primary">保存选帧</button>
+            </div>
+          </div>
+          <div id="frameGrid" class="frame-grid"></div>
+        </div>
+
+        <div class="card">
+          <h2>动画预览 &amp; 键盘试玩区</h2>
+          <div class="preview-stage-wrap">
+            <canvas id="previewCanvas" width="420" height="360"></canvas>
+          </div>
+
+          <div class="toolbar-row">
+            <button id="btnPlayToggle" class="btn btn-sm btn-primary">暂停</button>
+            <label>FPS: <input type="number" id="playFps" value="10" min="1" max="30" class="mini-num" /></label>
+            <label class="checkbox-inline"><input type="checkbox" id="playLoop" checked /> 循环</label>
+            <label class="checkbox-inline"><input type="checkbox" id="playOnion" /> 洋葱皮</label>
+            <select id="playBg" class="mini-select">
+              <option value="checker">棋盘格</option>
+              <option value="godot">Godot 暗灰蓝</option>
+              <option value="dark">纯黑</option>
+              <option value="light">浅灰</option>
+            </select>
+          </div>
+
+          <div class="divider"></div>
+          <h3>交互试玩模式（测试游戏手感）</h3>
+          <label class="checkbox-inline" style="margin-bottom:8px;">
+            <input type="checkbox" id="playtestModeToggle" />
+            开启键盘试玩：<b>A / D</b> 左右移动并翻转 · <b>Space</b> 跳跃 · <b>J</b> 攻击
+          </label>
+          <div class="grid-2-compact">
+            <div class="form-row"><label>待机绑定动作</label><select id="bindIdle"></select></div>
+            <div class="form-row"><label>移动绑定动作</label><select id="bindWalk"></select></div>
+            <div class="form-row"><label>跳跃绑定动作</label><select id="bindJump"></select></div>
+            <div class="form-row"><label>攻击绑定动作</label><select id="bindAttack"></select></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- MASK EDITOR DRAWER -->
+      <div id="maskEditorCard" class="card hidden" style="margin-top: 16px;">
+        <div class="card-header-row">
+          <h2>遮罩画笔精修 · 第 <span id="maskFrameIdx">-</span> 帧（保留原图 RGB，仅修改透明遮罩）</h2>
+          <button id="btnCloseMaskEditor" class="btn btn-sm btn-ghost">关闭编辑器</button>
+        </div>
+        <div class="toolbar-row">
+          <button id="btnBrushErase" class="btn btn-sm btn-primary">橡皮擦（涂透明）</button>
+          <button id="btnBrushRestore" class="btn btn-sm btn-outline">恢复笔（找回遗漏）</button>
+          <label>画笔大小: <span id="lblBrushSize">24</span>px
+            <input type="range" id="brushSize" min="4" max="80" value="24" />
+          </label>
+          <button id="btnMaskReset" class="btn btn-sm btn-outline">重置本帧修改</button>
+          <button id="btnMaskSave" class="btn btn-sm btn-primary">保存遮罩到磁盘</button>
+        </div>
+        <div class="mask-canvas-wrap">
+          <canvas id="maskCanvas"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <!-- STEP 4 -->
+    <section id="tab-step4" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>导出 Godot / Unity / UE 动作资产包</h2>
+          <p class="hint">打包内容：透明 PNG 序列帧 + 统一尺寸精灵图集 (Sprite Sheet) + <b>Godot 4 `.tres` SpriteFrames 资源</b> + 含 Unity Multiple / UE Paper2D 切片坐标的 `metadata.json`。</p>
+
+          <div class="grid-2-compact">
+            <div class="form-row">
+              <label>导出动作</label>
+              <select id="exportActionSelect"></select>
+            </div>
+            <div class="form-row">
+              <label>帧对齐方式（防滑步关键）</label>
+              <select id="exportAlignMode">
+                <option value="bottom_center" selected>脚底居中对齐（2D 平台/动作推荐）</option>
+                <option value="center">角色包围盒居中</option>
+                <option value="original">保留原机位坐标（适合严格固定机位）</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>导出播放 FPS</label>
+              <input type="number" id="exportFps" value="10" min="1" max="60" />
+            </div>
+            <div class="form-row">
+              <label>每帧四周留白 (px)</label>
+              <input type="number" id="exportPadding" value="16" min="0" max="128" />
+            </div>
+            <div class="form-row">
+              <label>精灵图集列数 (0 = 自动方形)</label>
+              <input type="number" id="exportColumns" value="0" min="0" max="64" />
+            </div>
+            <div class="form-row">
+              <label>Godot 资源路径前缀 (用于 .tres)</label>
+              <input type="text" id="exportGodotResDir" value="res://assets/sprites" />
+            </div>
+          </div>
+
+          <label class="checkbox-inline" style="margin-bottom:8px;">
+            <input type="checkbox" id="exportLoop" checked />
+            在 Godot SpriteFrames 中默认开启循环播放 (loop = true)
+          </label>
+          <label class="checkbox-inline" style="margin-bottom:12px;">
+            <input type="checkbox" id="exportDirectGodot" />
+            同时直接写入已配置的本地 Godot 工程目录（跳过解压覆盖）
+          </label>
+
+          <div class="btn-row">
+            <button id="btnExportBundle" class="btn btn-primary">导出单动作包 (.zip)</button>
+            <button id="btnExportAllBundle" class="btn btn-outline">整角色多动作 MultiMesh 合图导出</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>导出结果与引擎接入信息</h2>
+          <div id="exportResultBox" class="export-result">
+            <p class="hint">点击左侧按钮后，这里会显示图集规格、Godot 4 `.tres` / MultiMesh JSON 路径以及直接下载链接。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STEP 5: STATIC BATCH -->
+    <section id="tab-step5" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>批量立牌 / 组件图标去背与规格归一</h2>
+          <p class="hint">适用于一次性处理 128×128 图标、采集立牌、武器侧视图或鸡尾酒分层杯型：自动抠图、可选统一深褐外描边（<code>#3A2A1E</code>）、居中缩放并导出 ZIP 或直写 Godot。</p>
+
+          <div class="form-row">
+            <label>批量选择图片（支持多选 PNG/JPG）</label>
+            <input type="file" id="batchFilesInput" accept="image/*" multiple />
+          </div>
+
+          <div class="grid-2-compact">
+            <div class="form-row">
+              <label>去背模式</label>
+              <select id="batchMode">
+                <option value="chroma" selected>纯色键去背 (绿/白/品红底)</option>
+                <option value="hybrid">AI + 纯色混合</option>
+                <option value="ai_only">纯 AI 去背</option>
+                <option value="vfx_luma">黑底发光提 Alpha</option>
+                <option value="keep_alpha">保留原图 Alpha</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>目标画布尺寸 (0 = 仅紧致裁切)</label>
+              <select id="batchTargetSize">
+                <option value="128" selected>128 × 128 (UI / 组件图标)</option>
+                <option value="256">256 × 256 (采集立牌 / 武器)</option>
+                <option value="512">512 × 512 (大型地标 / 酒杯)</option>
+                <option value="0">不缩放，紧致透明裁切</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label>统一外描边颜色 (留空=不加)</label>
+              <input type="text" id="batchOutlineHex" value="#3A2A1E" />
+            </div>
+            <div class="form-row">
+              <label>外描边宽度 (px, 0=不加)</label>
+              <input type="number" id="batchOutlinePx" value="2" min="0" max="8" />
+            </div>
+            <div class="form-row">
+              <label>内边距 Padding (px)</label>
+              <input type="number" id="batchPadding" value="8" min="0" max="64" />
+            </div>
+            <div class="form-row">
+              <label>Godot 目标目录 (res://...)</label>
+              <input type="text" id="batchGodotResDir" value="res://assets/icons" />
+            </div>
+          </div>
+
+          <label class="checkbox-inline" style="margin-bottom:12px;">
+            <input type="checkbox" id="batchDirectGodot" />
+            同时直接写入本地 Godot 工程目录
+          </label>
+
+          <div class="btn-row">
+            <button id="btnRunStaticBatch" class="btn btn-primary">执行批量处理并打包</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>批处理结果预览</h2>
+          <div id="batchResultMeta" class="meta-bar" style="margin-top:0; margin-bottom:10px;"></div>
+          <div id="batchPreviewGrid" class="frame-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STEP 6: 2D RIGGING -->
+    <section id="tab-step6" class="tab-panel">
+      <div class="grid-workbench">
+        <div class="card">
+          <div class="card-header-row">
+            <h2>2D 拆件骨骼拼装画布</h2>
+            <div class="btn-row">
+              <span class="hint" style="margin:0;">左键拖拽调位置 · Shift+拖拽调红点 Pivot</span>
+            </div>
+          </div>
+          <div class="preview-stage-wrap">
+            <canvas id="rigCanvas" width="640" height="520"></canvas>
+          </div>
+          <div class="toolbar-row">
+            <input type="file" id="rigSheetInput" accept="image/*" style="width:auto; flex:1;" />
+            <select id="rigSliceMode" class="mini-select">
+              <option value="chroma" selected>纯色键切片</option>
+              <option value="hybrid">AI+纯色切片</option>
+            </select>
+            <button id="btnSliceRigSheet" class="btn btn-primary">自动切片拆件</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>骨骼层级 · Pivot · Godot 挂点</h2>
+          <div id="rigPartsList" class="rig-parts-list">
+            <p class="hint">请先在左侧上传 Banana 3 生成的拆件平铺图，点击「自动切片拆件」。</p>
+          </div>
+
+          <div class="divider"></div>
+          <div class="grid-2-compact">
+            <div class="form-row">
+              <label>Godot Rig 资源路径</label>
+              <input type="text" id="rigGodotResDir" value="res://assets/rigs" />
+            </div>
+            <div class="form-row" style="display:flex; align-items:flex-end;">
+              <label class="checkbox-inline" style="margin-bottom:8px;">
+                <input type="checkbox" id="rigDirectGodot" />
+                直写本地 Godot 工程
+              </label>
+            </div>
+          </div>
+
+          <div class="btn-row">
+            <button id="btnSaveRig" class="btn btn-outline">保存骨骼配置</button>
+            <button id="btnExportRig" class="btn btn-primary">导出 Godot Skeleton2D (.tscn)</button>
+          </div>
+          <div id="rigExportResult" class="meta-bar"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- SETTINGS MODAL -->
+  <div id="settingsModal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-content">
+      <div class="card-header-row">
+        <h2>API 接口预留设置 &amp; 引擎默认项</h2>
+        <button id="btnCloseSettings" class="btn btn-sm btn-ghost">✕</button>
+      </div>
+      <div class="form-row">
+        <label>默认视频来源</label>
+        <select id="setDefaultProvider"></select>
+      </div>
+      <div class="form-row">
+        <label>Google Gemini API Key（留空则仅用手动 Flow 模式）</label>
+        <input type="password" id="setGeminiKey" placeholder="AIza..." />
+      </div>
+      <div class="grid-2-compact">
+        <div class="form-row">
+          <label>Gemini Base URL</label>
+          <input type="text" id="setGeminiBaseUrl" />
+        </div>
+        <div class="form-row">
+          <label>Gemini 图像模型名称</label>
+          <input type="text" id="setGeminiImageModel" placeholder="gemini-2.5-flash-image" />
+        </div>
+      </div>
+      <div class="form-row">
+        <label>Veo 视频模型名称</label>
+        <input type="text" id="setVeoModel" />
+      </div>
+      <div class="divider"></div>
+      <div class="form-row">
+        <label>自定义 HTTP 视频服务 URL（如 Colab ngrok / ComfyUI 桥接）</label>
+        <input type="text" id="setCustomUrl" placeholder="http://127.0.0.1:8188/generate" />
+      </div>
+      <div class="form-row">
+        <label>自定义服务 Bearer Token（可选）</label>
+        <input type="password" id="setCustomKey" />
+      </div>
+      <div class="form-row">
+        <label>默认 Godot 资源目录</label>
+        <input type="text" id="setGodotResDir" value="res://assets/sprites" />
+      </div>
+      <div class="form-row">
+        <label>本地 Godot 4 工程根目录（可选，用于一键直写资产，例：D:\BrewlandGodot）</label>
+        <input type="text" id="setGodotProjectDir" placeholder="D:\BrewlandGodot" />
+      </div>
+      <div class="btn-row" style="justify-content: flex-end; margin-top: 14px;">
+        <button id="btnSaveSettings" class="btn btn-primary">保存设置</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

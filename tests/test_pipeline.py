@@ -1,0 +1,621 @@
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+from PIL import Image
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+TEST_DATA_DIR = Path(tempfile.mkdtemp(prefix="spriteflow_test_"))
+os.environ["SPRITEFLOW_DATA_DIR"] = str(TEST_DATA_DIR)
+
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from fastapi.testclient import TestClient  # noqa: E402
+from app.main import app  # noqa: E402
+
+
+def _make_character_png_bytes(width: int = 700, height: int = 700) -> bytes:
+    """Create a synthetic RGBA character image with transparent border."""
+    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    arr = np.array(img)
+    # Body (red) + head (blue) inside [100:640, 200:500] => size 300x540 (longest > 512)
+    arr[220:640, 220:480] = [210, 45, 50, 255]
+    arr[100:220, 260:440] = [50, 90, 220, 255]
+    out = Image.fromarray(arr, mode="RGBA")
+    buf = io.BytesIO()
+    out.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_green_screen_video(path: Path, num_frames: int = 12, size: int = 256) -> None:
+    """Create a synthetic 12-frame green-screen (#00FF00) MP4 with an animated character."""
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(path), fourcc, 12.0, (size, size))
+    assert writer.isOpened(), "cv2.VideoWriter failed to open mp4v output"
+    try:
+        for i in range(num_frames):
+            # Pure green background in BGR: (0, 255, 0)
+            frame = np.zeros((size, size, 3), dtype=np.uint8)
+            frame[:, :] = (0, 255, 0)
+            offset_y = int(12 * np.sin(i * np.pi / 6.0))
+            # Draw character body (BGR red) and head (BGR blue)
+            cv2.rectangle(frame, (88, 96 - offset_y), (168, 210 - offset_y), (40, 40, 220), -1)
+            cv2.circle(frame, (128, 72 - offset_y), 24, (220, 90, 40), -1)
+            writer.write(frame)
+    finally:
+        writer.release()
+
+
+class SpriteFlowPipelineTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.client = TestClient(app)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(TEST_DATA_DIR, ignore_errors=True)
+
+    def test_full_pipeline_and_api_contracts(self) -> None:
+        # 1. Bootstrap & settings
+        boot = self.client.get("/api/bootstrap")
+        self.assertEqual(boot.status_code, 200)
+        boot_json = boot.json()
+        self.assertIn("providers", boot_json)
+        self.assertIn("backdrop_presets", boot_json)
+        self.assertIn("art_style_presets", boot_json)
+        self.assertIn("camera_view_presets", boot_json)
+
+        save_set = self.client.post(
+            "/api/settings",
+            json={
+                "godot_res_dir": "res://game/sprites",
+                "gemini_api_key": "",
+                "gemini_image_model": "gemini-3-pro-image-preview",
+            },
+        )
+        self.assertEqual(save_set.status_code, 200)
+        self.assertEqual(save_set.json()["settings"]["godot_res_dir"], "res://game/sprites")
+        self.assertEqual(save_set.json()["settings"]["gemini_image_model"], "gemini-3-pro-image-preview")
+
+        # 2. Project create / get / delete
+        tmp_proj = self.client.post("/api/projects", json={"name": "TempHero"}).json()["project"]
+        self.assertEqual(self.client.get(f"/api/projects/{tmp_proj['id']}").status_code, 200)
+        self.assertEqual(self.client.delete(f"/api/projects/{tmp_proj['id']}").status_code, 200)
+        self.assertEqual(self.client.get(f"/api/projects/{tmp_proj['id']}").status_code, 404)
+
+        proj = self.client.post("/api/projects", json={"name": "Knight_01"}).json()["project"]
+        pid = proj["id"]
+
+        # 3. Preprocess character reference & prompt generation
+        char_png = _make_character_png_bytes()
+        prep_resp = self.client.post(
+            f"/api/projects/{pid}/preprocess",
+            files={"image": ("hero.png", char_png, "image/png")},
+            data={
+                "canvas_size": "1024",
+                "max_char_size": "512",
+                "top_ratio": "0.667",
+                "backdrop_key": "green",
+                "auto_remove_bg": "true",
+                "matting_mode": "ai_only",
+            },
+        )
+        self.assertEqual(prep_resp.status_code, 200, prep_resp.text)
+        prep_data = prep_resp.json()
+        meta = prep_data["meta"]
+        self.assertEqual(meta["canvas_size"], 1024)
+        self.assertLessEqual(max(meta["char_placed_size"]), 512)
+        # Verify 2/3 top headroom placement
+        remaining_y = 1024 - meta["char_placed_size"][1]
+        self.assertAlmostEqual(meta["placement_xy"][1], int(round(remaining_y * 0.667)), delta=2)
+
+        prep_file = self.client.get(f"/api/projects/{pid}/files/preprocessed_reference.png")
+        self.assertEqual(prep_file.status_code, 200)
+        prep_img = Image.open(io.BytesIO(prep_file.content))
+        self.assertEqual(prep_img.size, (1024, 1024))
+        self.assertEqual(prep_img.getpixel((5, 5))[:3], (0, 255, 0))
+
+        prompt_resp = self.client.post(
+            "/api/prompts",
+            json={"action_type": "idle", "custom_desc": "", "backdrop_key": "green", "loop_mode": "auto"},
+        )
+        self.assertEqual(prompt_resp.status_code, 200)
+        self.assertTrue(prompt_resp.json()["is_loop"])
+        self.assertIn("green", prompt_resp.json()["flow_prompt"].lower())
+
+        # 4. Upload green-screen video & extract frames (chroma mode + consecutive_fps)
+        vid_path = TEST_DATA_DIR / "synthetic_idle.mp4"
+        _make_green_screen_video(vid_path, num_frames=12, size=256)
+        with vid_path.open("rb") as vf:
+            up_resp = self.client.post(
+                f"/api/projects/{pid}/actions/idle/upload-video",
+                files={"video": ("idle.mp4", vf, "video/mp4")},
+                data={
+                    "target_fps": "12",
+                    "max_frames": "12",
+                    "mode": "chroma",
+                    "key_color": "auto",
+                    "despill_strength": "0.85",
+                    "sampling_mode": "consecutive_fps",
+                    "fps": "10",
+                    "loop": "true",
+                },
+            )
+        self.assertEqual(up_resp.status_code, 200, up_resp.text)
+        action = up_resp.json()["action"]
+        self.assertEqual(len(action["frames"]), 12)
+        self.assertEqual(action["matting_mode_used"], "chroma")
+
+        src0_bytes = self.client.get(f"/api/projects/{pid}/files/actions/idle/frames/source_000.png").content
+        mask0_bytes = self.client.get(f"/api/projects/{pid}/files/actions/idle/frames/mask_000.png").content
+        f0_resp = self.client.get(f"/api/projects/{pid}/files/actions/idle/frames/frame_000.png")
+        self.assertEqual(f0_resp.status_code, 200)
+        src0_img = Image.open(io.BytesIO(src0_bytes))
+        mask0_img = Image.open(io.BytesIO(mask0_bytes))
+        f0_img = Image.open(io.BytesIO(f0_resp.content)).convert("RGBA")
+        # ROI auto-crop must keep source, mask, and frame aligned with identical dimensions
+        self.assertEqual(src0_img.size, f0_img.size)
+        self.assertEqual(mask0_img.size, f0_img.size)
+        self.assertLess(f0_img.size[0], 256)
+
+        f0 = np.array(f0_img)
+        fh, fw = f0.shape[:2]
+        self.assertEqual(int(f0[4, 4, 3]), 0)  # corner transparent
+        self.assertGreater(int(f0[fh // 2, fw // 2, 3]), 240)  # character body opaque
+
+        # 5. Rematte with hybrid mode (mocked ROI AI alpha) + uniform_span & fallback behavior
+        def fake_ai_alpha(bgr: np.ndarray, model_name: str = "isnet-anime") -> np.ndarray:
+            h, w = bgr.shape[:2]
+            # Cover entire ROI including green corners to verify crisp chroma still keys out green corners
+            return np.full((h, w), 255, dtype=np.uint8)
+
+        with patch("app.matting.compute_ai_alpha", side_effect=fake_ai_alpha):
+            hyb_resp = self.client.post(
+                f"/api/projects/{pid}/actions/idle/rematte",
+                json={
+                    "target_fps": 12,
+                    "max_frames": 6,
+                    "mode": "hybrid",
+                    "key_color": "green",
+                    "sampling_mode": "uniform_span",
+                },
+            )
+        self.assertEqual(hyb_resp.status_code, 200, hyb_resp.text)
+        self.assertEqual(hyb_resp.json()["action"]["matting_mode_used"], "hybrid")
+        self.assertEqual(len(hyb_resp.json()["action"]["frames"]), 6)
+
+        f0_hyb = np.array(
+            Image.open(
+                io.BytesIO(self.client.get(f"/api/projects/{pid}/files/actions/idle/frames/frame_000.png").content)
+            ).convert("RGBA")
+        )
+        hh, hw = f0_hyb.shape[:2]
+        # Crisp hybrid must remove green corners even when AI mask returns 255 across the ROI
+        self.assertEqual(int(f0_hyb[5, 5, 3]), 0)
+        self.assertGreater(int(f0_hyb[hh // 2, hw // 2, 3]), 240)
+
+        with patch("app.matting.compute_ai_alpha", side_effect=RuntimeError("offline")):
+            fb_resp = self.client.post(
+                f"/api/projects/{pid}/actions/idle/rematte",
+                json={
+                    "target_fps": 12,
+                    "max_frames": 6,
+                    "mode": "hybrid",
+                    "key_color": "green",
+                    "sampling_mode": "uniform_span",
+                },
+            )
+        self.assertEqual(fb_resp.status_code, 200)
+        self.assertEqual(fb_resp.json()["action"]["matting_mode_used"], "chroma_fallback")
+
+        # 6. Manual mask edit preserves source RGB & updates alpha
+        src0_bytes = self.client.get(f"/api/projects/{pid}/files/actions/idle/frames/source_000.png").content
+        src0_rgb = np.array(Image.open(io.BytesIO(src0_bytes)).convert("RGB"))
+        sh, sw = src0_rgb.shape[:2]
+        custom_mask = np.full((sh, sw), 255, dtype=np.uint8)
+        custom_mask[:, : sw // 2] = 0  # Erase left half
+        mbuf = io.BytesIO()
+        Image.fromarray(custom_mask, mode="L").save(mbuf, format="PNG")
+        mask_resp = self.client.post(
+            f"/api/projects/{pid}/actions/idle/frames/0/mask",
+            files={"mask": ("mask.png", mbuf.getvalue(), "image/png")},
+        )
+        self.assertEqual(mask_resp.status_code, 200, mask_resp.text)
+        edited_f0 = np.array(
+            Image.open(
+                io.BytesIO(self.client.get(f"/api/projects/{pid}/files/actions/idle/frames/frame_000.png").content)
+            ).convert("RGBA")
+        )
+        self.assertEqual(int(edited_f0[sh // 2, sw // 4, 3]), 0)
+        self.assertEqual(int(edited_f0[sh // 2, (3 * sw) // 4, 3]), 255)
+        # Interior RGB pixel preserved
+        self.assertTrue(np.array_equal(edited_f0[sh // 2, sw // 2 + 4, :3], src0_rgb[sh // 2, sw // 2 + 4, :3]))
+
+        # 7. Select subset of frames & export ZIP for Godot / Unity / UE
+        sel_resp = self.client.post(
+            f"/api/projects/{pid}/actions/idle/frames/select",
+            json={"selected_indices": [0, 1, 2, 3], "fps": 8, "loop": True},
+        )
+        self.assertEqual(sel_resp.status_code, 200)
+
+        exp_resp = self.client.post(
+            f"/api/projects/{pid}/actions/idle/export",
+            json={
+                "fps": 8,
+                "loop": True,
+                "align_mode": "bottom_center",
+                "padding": 16,
+                "columns": 2,
+                "godot_res_dir": "res://game/sprites",
+            },
+        )
+        self.assertEqual(exp_resp.status_code, 200, exp_resp.text)
+        exp_data = exp_resp.json()
+        dl_resp = self.client.get(exp_data["download_url"])
+        self.assertEqual(dl_resp.status_code, 200)
+
+        with zipfile.ZipFile(io.BytesIO(dl_resp.content)) as zf:
+            names = set(zf.namelist())
+            self.assertIn("idle_spritesheet.png", names)
+            self.assertIn("idle.tres", names)
+            self.assertIn("metadata.json", names)
+            self.assertIn("GODOT_IMPORT_README.txt", names)
+            for idx in range(4):
+                self.assertIn(f"frames/idle_{idx:03d}.png", names)
+
+            tres = zf.read("idle.tres").decode("utf-8")
+            self.assertIn('[gd_resource type="SpriteFrames"', tres)
+            self.assertIn("AtlasTexture", tres)
+            self.assertIn("Rect2(", tres)
+            self.assertIn("res://game/sprites/idle_spritesheet.png", tres)
+
+            meta_json = json.loads(zf.read("metadata.json").decode("utf-8"))
+            self.assertEqual(meta_json["frame_count"], 4)
+            self.assertIn("godot", meta_json)
+            self.assertIn("unity", meta_json)
+            self.assertIn("unreal_paper2d", meta_json)
+
+        # 8. Reserved Gemini Veo API without key returns helpful 400 error
+        gen_resp = self.client.post(
+            f"/api/projects/{pid}/actions/idle/generate-video",
+            json={"provider_id": "gemini_veo", "prompt": "idle animation", "use_end_frame_loop": True},
+        )
+        self.assertEqual(gen_resp.status_code, 400)
+        self.assertIn("Gemini API Key", gen_resp.json()["detail"])
+
+        # 9. Banana 3 character prompt builder (base_idle & keyframe_pose)
+        cp_base = self.client.post(
+            "/api/prompts/character",
+            json={
+                "character_desc": "armored knight with cape",
+                "art_style": "anime_cel",
+                "camera_view": "side_right",
+                "backdrop_key": "green",
+                "mode": "base_idle",
+            },
+        )
+        self.assertEqual(cp_base.status_code, 200)
+        self.assertIn("armored knight with cape", cp_base.json()["banana_prompt"])
+        self.assertIn("green", cp_base.json()["banana_prompt"].lower())
+
+        cp_pose = self.client.post(
+            "/api/prompts/character",
+            json={
+                "character_desc": "armored knight",
+                "art_style": "dark_fantasy",
+                "camera_view": "side_right",
+                "backdrop_key": "magenta",
+                "mode": "keyframe_pose",
+                "pose_desc": "sword slash follow-through",
+            },
+        )
+        self.assertEqual(cp_pose.status_code, 200)
+        self.assertIn("sword slash follow-through", cp_pose.json()["banana_prompt"])
+        self.assertIn("magenta", cp_pose.json()["banana_prompt"].lower())
+
+        # 10. Reserved Gemini Image API without key returns 400; mocked success updates raw & preprocessed ref
+        gen_char_no_key = self.client.post(
+            f"/api/projects/{pid}/generate-character",
+            json={"prompt": cp_base.json()["banana_prompt"], "auto_preprocess": True},
+        )
+        self.assertEqual(gen_char_no_key.status_code, 400)
+        self.assertIn("Gemini API Key", gen_char_no_key.json()["detail"])
+
+        async def fake_image_gen(*args, **kwargs) -> bytes:
+            # Return a green-screen RGB PNG with a central character rectangle
+            arr = np.zeros((256, 256, 3), dtype=np.uint8)
+            arr[:, :] = [0, 255, 0]
+            arr[60:220, 90:170] = [200, 50, 60]
+            b = io.BytesIO()
+            Image.fromarray(arr, mode="RGB").save(b, format="PNG")
+            return b.getvalue()
+
+        with patch("app.providers.GeminiImageProvider.generate", side_effect=fake_image_gen):
+            gen_char_ok = self.client.post(
+                f"/api/projects/{pid}/generate-character",
+                json={
+                    "prompt": cp_base.json()["banana_prompt"],
+                    "auto_preprocess": True,
+                    "backdrop_key": "green",
+                },
+            )
+        self.assertEqual(gen_char_ok.status_code, 200, gen_char_ok.text)
+        self.assertEqual(gen_char_ok.json()["project"]["raw_reference"], "raw_reference.png")
+        self.assertEqual(gen_char_ok.json()["project"]["preprocessed_reference"], "preprocessed_reference.png")
+        self.assertEqual(gen_char_ok.json()["meta"]["canvas_size"], 1024)
+
+        # 11. Don't Starve paper-cutout & front-facing presets
+        cp_ds = self.client.post(
+            "/api/prompts/character",
+            json={
+                "character_desc": "tiny survivor with lantern",
+                "art_style": "dont_starve_paper",
+                "camera_view": "front_facing",
+                "backdrop_key": "green",
+                "mode": "base_idle",
+            },
+        )
+        self.assertEqual(cp_ds.status_code, 200)
+        self.assertIn("Don't Starve", cp_ds.json()["banana_prompt"])
+        self.assertIn("front-facing", cp_ds.json()["banana_prompt"])
+
+        act_pw = self.client.post(
+            "/api/prompts",
+            json={"action_type": "paper_walk", "custom_desc": "", "backdrop_key": "green", "loop_mode": "auto"},
+        )
+        self.assertEqual(act_pw.status_code, 200)
+        self.assertTrue(act_pw.json()["is_loop"])
+        self.assertEqual(act_pw.json()["recommended_fps"], 8)
+        self.assertIn("paper-cutout", act_pw.json()["flow_prompt"])
+
+        # 12. Global steady-state auto_loop skips static intro (frames 0..14) and finds clean 1.0s cycle
+        intro_vid = TEST_DATA_DIR / "synthetic_intro_loop.mp4"
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(str(intro_vid), fourcc, 24.0, (256, 256))
+        self.assertTrue(writer.isOpened())
+        try:
+            for i in range(64):
+                frame = np.zeros((256, 256, 3), dtype=np.uint8)
+                frame[:, :] = (0, 255, 0)
+                if i < 15:
+                    dx, dy = 0, 0  # static standing intro
+                else:
+                    phase = ((i - 15) % 24) / 24.0 * 2.0 * np.pi
+                    dx = int(round(18 * np.sin(phase)))
+                    dy = int(round(10 * abs(np.cos(phase))))
+                cv2.rectangle(frame, (96 + dx, 90 - dy), (160 + dx, 210 - dy), (40, 40, 220), -1)
+                cv2.circle(frame, (128 + dx, 66 - dy), 22, (220, 90, 40), -1)
+                writer.write(frame)
+        finally:
+            writer.release()
+
+        with intro_vid.open("rb") as vf:
+            pw_resp = self.client.post(
+                f"/api/projects/{pid}/actions/paper_walk/upload-video",
+                files={"video": ("paper_walk.mp4", vf, "video/mp4")},
+                data={
+                    "target_fps": "12",
+                    "max_frames": "16",
+                    "mode": "chroma",
+                    "key_color": "auto",
+                    "sampling_mode": "auto_loop",
+                    "fps": "8",
+                    "loop": "true",
+                },
+            )
+        self.assertEqual(pw_resp.status_code, 200, pw_resp.text)
+        pw_act = pw_resp.json()["action"]
+        self.assertGreaterEqual(pw_act["sampled_start_sec"], 0.5)
+        self.assertIsNotNone(pw_act["detected_loop_sec"])
+        self.assertAlmostEqual(pw_act["detected_loop_sec"], 1.0, delta=0.15)
+        self.assertIsNotNone(pw_act["loop_seam_score"])
+        self.assertLess(pw_act["loop_seam_score"], 5.0)
+
+    def test_vfx_static_batch_rig_and_multimesh_export(self) -> None:
+        proj = self.client.post("/api/projects", json={"name": "BrewMaster"}).json()["project"]
+        pid = proj["id"]
+
+        # 1. New prompts: parts_sheet, icon_or_prop, brewland_paper, vfx_fire_burst
+        p_parts = self.client.post(
+            "/api/prompts/character",
+            json={
+                "character_desc": "wandering brewmaster with apron",
+                "art_style": "brewland_paper",
+                "camera_view": "side_right",
+                "backdrop_key": "green",
+                "mode": "parts_sheet",
+            },
+        )
+        self.assertEqual(p_parts.status_code, 200)
+        self.assertIn("#3A2A1E", p_parts.json()["banana_prompt"])
+        self.assertIn("modular body-parts", p_parts.json()["banana_prompt"])
+
+        p_icon = self.client.post(
+            "/api/prompts/character",
+            json={
+                "character_desc": "brass champagne bottle icon",
+                "art_style": "brewland_paper",
+                "backdrop_key": "white",
+                "mode": "icon_or_prop",
+            },
+        )
+        self.assertEqual(p_icon.status_code, 200)
+        self.assertIn("UI icon", p_icon.json()["banana_prompt"])
+
+        p_vfx = self.client.post(
+            "/api/prompts",
+            json={"action_type": "vfx_fire_burst", "backdrop_key": "black", "loop_mode": "auto"},
+        )
+        self.assertEqual(p_vfx.status_code, 200)
+        self.assertFalse(p_vfx.json()["is_loop"])
+        self.assertIn("VFX", p_vfx.json()["flow_prompt"])
+
+        # 2. VFX black-background luma matting preserves soft semi-transparent glow
+        vfx_vid = TEST_DATA_DIR / "vfx_fire.mp4"
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(str(vfx_vid), fourcc, 12.0, (128, 128))
+        self.assertTrue(writer.isOpened())
+        try:
+            yy, xx = np.ogrid[:128, :128]
+            dist = np.sqrt((xx - 64) ** 2 + (yy - 64) ** 2)
+            for i in range(6):
+                radius = 18.0 + i * 5.0
+                falloff = np.clip(1.0 - dist / radius, 0.0, 1.0)
+                frame = np.zeros((128, 128, 3), dtype=np.uint8)
+                # BGR orange/amber glow fading softly into pure black
+                frame[:, :, 2] = np.clip(falloff * 255.0, 0, 255).astype(np.uint8)
+                frame[:, :, 1] = np.clip(falloff * 140.0, 0, 255).astype(np.uint8)
+                frame[:, :, 0] = np.clip(falloff * 30.0, 0, 255).astype(np.uint8)
+                writer.write(frame)
+        finally:
+            writer.release()
+
+        with vfx_vid.open("rb") as vf:
+            vfx_resp = self.client.post(
+                f"/api/projects/{pid}/actions/fire_burst/upload-video",
+                files={"video": ("fire.mp4", vf, "video/mp4")},
+                data={
+                    "target_fps": "12",
+                    "max_frames": "6",
+                    "mode": "vfx_luma",
+                    "sampling_mode": "consecutive_fps",
+                    "fps": "14",
+                    "loop": "false",
+                },
+            )
+        self.assertEqual(vfx_resp.status_code, 200, vfx_resp.text)
+        self.assertEqual(vfx_resp.json()["action"]["matting_mode_used"], "vfx_luma")
+
+        f0_vfx = np.array(
+            Image.open(
+                io.BytesIO(self.client.get(f"/api/projects/{pid}/files/actions/fire_burst/frames/frame_000.png").content)
+            ).convert("RGBA")
+        )
+        self.assertEqual(int(f0_vfx[2, 2, 3]), 0)
+        self.assertGreater(int(f0_vfx[f0_vfx.shape[0] // 2, f0_vfx.shape[1] // 2, 3]), 200)
+        # Verify smooth gradient alpha pixels exist (not binary 0/255)
+        alphas = f0_vfx[:, :, 3]
+        self.assertTrue(np.any((alphas > 10) & (alphas < 200)))
+
+        # 3. Multi-action export-all + direct write to mock Godot directory
+        godot_dir = TEST_DATA_DIR / "MockGodotProject"
+        godot_dir.mkdir(parents=True, exist_ok=True)
+        # Add second action so export-all packs 2 animations
+        with vfx_vid.open("rb") as vf:
+            self.client.post(
+                f"/api/projects/{pid}/actions/steam_puff/upload-video",
+                files={"video": ("steam.mp4", vf, "video/mp4")},
+                data={"mode": "vfx_luma", "max_frames": "4", "sampling_mode": "consecutive_fps"},
+            )
+
+        exp_all = self.client.post(
+            f"/api/projects/{pid}/export-all",
+            json={
+                "align_mode": "center",
+                "padding": 8,
+                "godot_res_dir": "res://assets/vfx",
+                "direct_write_godot": True,
+                "godot_project_dir": str(godot_dir),
+            },
+        )
+        self.assertEqual(exp_all.status_code, 200, exp_all.text)
+        all_meta = exp_all.json()["metadata"]
+        self.assertIn("fire_burst", all_meta["animations"])
+        self.assertIn("steam_puff", all_meta["animations"])
+        self.assertEqual(len(all_meta["written_to_godot"]), 3)
+        self.assertTrue((godot_dir / "assets" / "vfx" / "BrewMaster_atlas.png").exists())
+        self.assertTrue((godot_dir / "assets" / "vfx" / "BrewMaster.tres").exists())
+        self.assertTrue((godot_dir / "assets" / "vfx" / "BrewMaster_multimesh_atlas.json").exists())
+
+        # 4. Static batch icon matting + uniform outline + 128x128 + direct write
+        icon_arr = np.zeros((200, 200, 3), dtype=np.uint8)
+        icon_arr[:, :] = [0, 255, 0]
+        icon_arr[40:160, 60:140] = [220, 140, 40]
+        ibuf = io.BytesIO()
+        Image.fromarray(icon_arr, mode="RGB").save(ibuf, format="PNG")
+
+        batch_resp = self.client.post(
+            f"/api/projects/{pid}/static-batch",
+            files=[("files", ("rum_bottle.png", ibuf.getvalue(), "image/png"))],
+            data={
+                "mode": "chroma",
+                "target_size": "128",
+                "padding": "8",
+                "outline_hex": "#3A2A1E",
+                "outline_px": "2",
+                "godot_res_dir": "res://assets/icons",
+                "direct_write_godot": "true",
+                "godot_project_dir": str(godot_dir),
+            },
+        )
+        self.assertEqual(batch_resp.status_code, 200, batch_resp.text)
+        bdata = batch_resp.json()
+        self.assertEqual(len(bdata["items"]), 1)
+        self.assertEqual(bdata["items"][0]["width"], 128)
+        self.assertEqual(bdata["items"][0]["height"], 128)
+        synced_icon = godot_dir / "assets" / "icons" / "rum_bottle.png"
+        self.assertTrue(synced_icon.exists())
+        out_icon = Image.open(synced_icon).convert("RGBA")
+        self.assertEqual(out_icon.size, (128, 128))
+        self.assertEqual(out_icon.getpixel((2, 2))[3], 0)
+
+        # 5. 2D skeletal parts slicing -> update -> export Godot Skeleton2D .tscn
+        sheet = np.zeros((256, 256, 3), dtype=np.uint8)
+        sheet[:, :] = [0, 255, 0]
+        # 3 clearly separated parts: head, torso, arm
+        sheet[20:70, 90:150] = [200, 180, 140]
+        sheet[95:185, 85:165] = [180, 60, 60]
+        sheet[100:165, 190:230] = [60, 120, 220]
+        sbuf = io.BytesIO()
+        Image.fromarray(sheet, mode="RGB").save(sbuf, format="PNG")
+
+        slice_resp = self.client.post(
+            f"/api/projects/{pid}/rig/slice",
+            files={"image": ("parts.png", sbuf.getvalue(), "image/png")},
+            data={"mode": "chroma", "min_area": "200"},
+        )
+        self.assertEqual(slice_resp.status_code, 200, slice_resp.text)
+        rig = slice_resp.json()["rig"]
+        self.assertEqual(len(rig["parts"]), 3)
+        self.assertEqual(len(rig["slots"]), 2)
+
+        rig["parts"][0]["name"] = "head"
+        upd_resp = self.client.post(
+            f"/api/projects/{pid}/rig/update",
+            json={"parts": rig["parts"], "slots": rig["slots"]},
+        )
+        self.assertEqual(upd_resp.status_code, 200)
+
+        rig_exp = self.client.post(
+            f"/api/projects/{pid}/rig/export",
+            json={
+                "godot_res_dir": "res://assets/rigs",
+                "direct_write_godot": True,
+                "godot_project_dir": str(godot_dir),
+            },
+        )
+        self.assertEqual(rig_exp.status_code, 200, rig_exp.text)
+        tscn_path = godot_dir / "assets" / "rigs" / "BrewMaster_rig.tscn"
+        self.assertTrue(tscn_path.exists())
+        tscn_content = tscn_path.read_text(encoding="utf-8")
+        self.assertIn('type="Skeleton2D"', tscn_content)
+        self.assertIn('type="Bone2D"', tscn_content)
+        self.assertIn('type="Sprite2D"', tscn_content)
+        self.assertIn('name="weapon_slot" type="Marker2D"', tscn_content)
+        self.assertIn('name="flask_slot" type="Marker2D"', tscn_content)
+
+
+if __name__ == "__main__":
+    unittest.main()
