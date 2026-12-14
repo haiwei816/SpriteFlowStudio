@@ -616,6 +616,85 @@ class SpriteFlowPipelineTests(unittest.TestCase):
         self.assertIn('name="weapon_slot" type="Marker2D"', tscn_content)
         self.assertIn('name="flask_slot" type="Marker2D"', tscn_content)
 
+    def test_game_assets_catalog_and_import(self) -> None:
+        mock_godot = TEST_DATA_DIR / "mock_game_proj"
+        (mock_godot / "config").mkdir(parents=True, exist_ok=True)
+        (mock_godot / "assets" / "candidates" / "art_style_combat_scene").mkdir(parents=True, exist_ok=True)
+        (mock_godot / "project.godot").write_text('config_version=5\n', encoding="utf-8")
+        manifest = {
+            "overrides_path": "res://config/asset_overrides.json",
+            "candidates_root": "res://assets/candidates",
+            "categories": [{"id": "art_style", "label": "画风定调"}],
+            "slots": [
+                {"id": "art_style_combat_scene", "category": "art_style", "kind": "ui", "label": "战斗画风", "spec": "16:9"}
+            ],
+        }
+        (mock_godot / "config" / "asset_studio_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (mock_godot / "assets" / "candidates" / "art_style_combat_scene" / "concept_a.png").write_bytes(_make_character_png_bytes(64, 64))
+
+        cat = self.client.get("/api/game-assets/catalog", params={"project_dir": str(mock_godot)})
+        self.assertEqual(cat.status_code, 200, cat.text)
+        cj = cat.json()
+        self.assertEqual(len(cj["slots"]), 1)
+        self.assertEqual(cj["slots"][0]["candidates"][0]["name"], "concept_a.png")
+
+        fresp = self.client.get("/api/game-assets/file", params={
+            "project_dir": str(mock_godot),
+            "res_path": "res://assets/candidates/art_style_combat_scene/concept_a.png",
+        })
+        self.assertEqual(fresp.status_code, 200)
+
+        sel = self.client.post("/api/game-assets/select", json={
+            "project_dir": str(mock_godot),
+            "slot_id": "art_style_combat_scene",
+            "res_path": "res://assets/candidates/art_style_combat_scene/concept_a.png",
+        })
+        self.assertEqual(sel.status_code, 200)
+        ov_data = json.loads((mock_godot / "config" / "asset_overrides.json").read_text(encoding="utf-8"))
+        self.assertEqual(ov_data["art_style_combat_scene"], "res://assets/candidates/art_style_combat_scene/concept_a.png")
+
+        up = self.client.post(
+            "/api/game-assets/upload",
+            data={"slot_id": "art_style_combat_scene", "apply_now": "true", "project_dir": str(mock_godot)},
+            files={"file": ("uploaded_b.png", _make_character_png_bytes(64, 64), "image/png")},
+        )
+        self.assertEqual(up.status_code, 200, up.text)
+        self.assertTrue((mock_godot / "assets" / "candidates" / "art_style_combat_scene" / "uploaded_b.png").is_file())
+
+        rst = self.client.post("/api/game-assets/reset", json={
+            "project_dir": str(mock_godot),
+            "slot_id": "art_style_combat_scene",
+        })
+        self.assertEqual(rst.status_code, 200)
+        ov_after = json.loads((mock_godot / "config" / "asset_overrides.json").read_text(encoding="utf-8"))
+        self.assertNotIn("art_style_combat_scene", ov_after)
+
+    def test_whole_body_rig_decomposition(self) -> None:
+        # Build a single connected full-body silhouette on transparent/solid canvas (head + torso/arms + split legs)
+        img = Image.new("RGBA", (300, 420), (0, 255, 0, 255))
+        arr = np.array(img)
+        arr[40:140, 100:200] = [220, 180, 150, 255]   # head
+        arr[140:280, 70:230] = [60, 70, 90, 255]      # cloak + torso + front arm
+        arr[280:390, 95:140] = [50, 40, 35, 255]      # leg L
+        arr[280:390, 160:205] = [50, 40, 35, 255]     # leg R
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="RGBA").save(buf, format="PNG")
+
+        proj = self.client.post("/api/projects", json={"name": "WholeBodyHero"}).json()["project"]
+        pid = proj["id"]
+        resp = self.client.post(
+            f"/api/projects/{pid}/rig/slice",
+            files={"image": ("hero_whole.png", buf.getvalue(), "image/png")},
+            data={"mode": "chroma", "split_strategy": "auto", "neck_ratio": "0.30", "hip_ratio": "0.68"},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        rig = resp.json()["rig"]
+        names = [p["name"] for p in rig["parts"]]
+        self.assertGreaterEqual(len(names), 4)
+        self.assertIn("torso", names)
+        self.assertIn("head", names)
+        self.assertTrue(any(s["name"] == "weapon_slot" for s in rig["slots"]))
+
 
 if __name__ == "__main__":
     unittest.main()

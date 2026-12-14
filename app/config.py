@@ -123,6 +123,10 @@ ART_STYLE_PRESETS = {
         "label": "《酒的世界》暖色纸片墨线风",
         "en": "2D Don't Starve inspired warm hand-drawn paper-cutout game art, bold uniform dark brown ink outlines (#3A2A1E), warm amber and malt gold palette, flat paper standee look, 40-degree top-down readability",
     },
+    "lost_castle_lamb": {
+        "label": "《失落城堡2 × 咩咩启示录》暗黑萌系粗墨线风",
+        "en": "Cult of the Lamb x Lost Castle 2 inspired 2.5D dark-cute fantasy game art, bold expressive thick dark ink outlines (#1A1214), adorable-creepy 2-head chibi proportions with expressive eyes, rich painterly medieval wood and iron shading, flat paper-standee silhouette readability with dramatic warm rim light",
+    },
 }
 
 CAMERA_VIEW_PRESETS = {

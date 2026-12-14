@@ -193,6 +193,17 @@ def build_character_image_prompt(
             "适用于批量生成采集点立牌、组件/原料 128×128 图标、酒杯套件或武器侧视图。",
             "下载多张图片后可在步骤 5「立牌 / 图标批处理」中一键去背、统一 #3A2A1E 外描边并规范尺寸。",
         ]
+    elif mode == "scene_concept":
+        banana_prompt = (
+            f"16:9 widescreen 40-degree top-down 2.5D gameplay scene concept art featuring {char_text}. "
+            f"{style_cfg['en']}. "
+            f"Atmospheric moody enchanted forest or cozy dark-fairytale tavern workshop environment, glowing amber and frost-cyan brew puddles, dramatic warm lantern rim lighting, high combat readability, "
+            f"strictly NO text, NO letters, NO UI words, NO watermark."
+        )
+        tips = [
+            "适用于在 Google Flow (Banana 3) 直接生成 16:9 场景定调概念图（记得在 Flow 画幅选择 16:9）。",
+            "出图后可切到第 7 页签「游戏槽位筛选 & 一键导入」，上传到「画风与场景定调」槽位与其他稿件大图对比。",
+        ]
     elif mode == "keyframe_pose":
         pose_text = pose_desc.strip() or "mid-air upward jump pose with knees bent and arms raised"
         banana_prompt = (

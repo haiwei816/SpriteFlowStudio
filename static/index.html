@@ -31,6 +31,7 @@
     <button class="tab-btn" data-tab="step4">4. 导出 &amp; MultiMesh 合图</button>
     <button class="tab-btn" data-tab="step5">5. 立牌 / 图标批处理</button>
     <button class="tab-btn" data-tab="step6">6. 2D 拆件骨骼绑定</button>
+    <button class="tab-btn" data-tab="step7">7. 游戏槽位筛选 &amp; 一键导入</button>
   </nav>
 
   <div id="toast" class="toast hidden"></div>
@@ -52,12 +53,14 @@
                   <option value="keyframe_pose">基于参考图改动作关键帧 (Pose)</option>
                   <option value="parts_sheet">生成 2D 骨骼拆件平铺图 (《饥荒》风)</option>
                   <option value="icon_or_prop">生成 128×128 图标 / 静态立牌</option>
+                  <option value="scene_concept">生成 16:9 游戏场景概念图（画风定调）</option>
                 </select>
               </div>
               <div class="form-row">
                 <label>画风预设</label>
                 <select id="charArtStyle">
-                  <option value="anime_cel" selected>日系赛璐璐 / 动漫手绘</option>
+                  <option value="lost_castle_lamb" selected>《失落城堡2 × 咩咩启示录》暗黑萌系粗墨线风</option>
+                  <option value="anime_cel">日系赛璐璐 / 动漫手绘</option>
                   <option value="brewland_paper">《酒的世界》暖色纸片墨线风</option>
                   <option value="dont_starve_paper">《饥荒》手绘纸片 / 墨线剪纸风</option>
                   <option value="hand_painted">2D 厚涂插画风</option>
@@ -566,19 +569,36 @@
         <div class="card">
           <div class="card-header-row">
             <h2>2D 拆件骨骼拼装画布</h2>
-            <div class="btn-row">
+            <div class="btn-row" style="align-items:center;">
+              <label class="checkbox-inline" style="margin:0;">
+                <input type="checkbox" id="rigExplodePreview" />
+                拆开预览（爆炸视图）
+              </label>
               <span class="hint" style="margin:0;">左键拖拽调位置 · Shift+拖拽调红点 Pivot</span>
             </div>
           </div>
           <div class="preview-stage-wrap">
             <canvas id="rigCanvas" width="640" height="520"></canvas>
           </div>
-          <div class="toolbar-row">
-            <input type="file" id="rigSheetInput" accept="image/*" style="width:auto; flex:1;" />
+          <div class="toolbar-row" style="flex-wrap:wrap; gap:8px;">
+            <input type="file" id="rigSheetInput" accept="image/*" style="width:auto; flex:1; min-width:180px;" />
             <select id="rigSliceMode" class="mini-select">
               <option value="chroma" selected>纯色键切片</option>
               <option value="hybrid">AI+纯色切片</option>
             </select>
+            <select id="rigSplitStrategy" class="mini-select">
+              <option value="auto" selected>自动（整图自动拆件 / 平铺切片）</option>
+              <option value="whole_body">强制整图自动拆件</option>
+              <option value="connected">仅平铺图连通域切片</option>
+            </select>
+            <label style="display:flex; align-items:center; gap:4px; font-size:12px; color:var(--muted);">
+              颈线%
+              <input type="number" id="rigNeckRatio" value="40" min="22" max="55" style="width:58px;" />
+            </label>
+            <label style="display:flex; align-items:center; gap:4px; font-size:12px; color:var(--muted);">
+              胯线%
+              <input type="number" id="rigHipRatio" value="69" min="56" max="84" style="width:58px;" />
+            </label>
             <button id="btnSliceRigSheet" class="btn btn-primary">自动切片拆件</button>
           </div>
         </div>
@@ -608,6 +628,101 @@
             <button id="btnExportRig" class="btn btn-primary">导出 Godot Skeleton2D (.tscn)</button>
           </div>
           <div id="rigExportResult" class="meta-bar"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STEP 7: GAME ASSET SCREENING & ONE-CLICK IMPORT -->
+    <section id="tab-step7" class="tab-panel">
+      <div class="card" style="margin-bottom: 14px;">
+        <div class="ga-connect-row">
+          <div style="flex: 1; min-width: 260px;">
+            <label style="display:block; font-size:12px; color:var(--muted); margin-bottom:4px;">本地 Godot 4 工程目录（联动 manifest &amp; asset_overrides.json）</label>
+            <input type="text" id="gaProjectDir" placeholder="D:\代号：酒世界\game" />
+          </div>
+          <button id="btnGaRefresh" class="btn btn-primary">连接 / 刷新槽位</button>
+          <span id="gaStatus" class="status-text"></span>
+        </div>
+        <div id="gaCategoryTabs" class="ga-cat-bar"></div>
+      </div>
+
+      <div class="ga-layout">
+        <!-- Left: Slot list -->
+        <div class="card">
+          <div class="form-row">
+            <label>筛选游戏槽位</label>
+            <input type="text" id="gaSearch" placeholder="搜索画风、武器、怪物、UI…" />
+          </div>
+          <div id="gaSlotList" class="ga-slot-list"></div>
+        </div>
+
+        <!-- Center: Big Preview Stage + Import Controls -->
+        <div class="card">
+          <div class="card-header-row">
+            <div>
+              <h2 id="gaSlotTitle">请选择左侧游戏槽位</h2>
+              <div id="gaSlotSpec" class="hint" style="margin:4px 0 0;"></div>
+            </div>
+            <span id="gaActiveBadge" class="ga-badge">默认程序化资产</span>
+          </div>
+
+          <div class="ga-stage-toolbar">
+            <div class="btn-row" style="margin:0;">
+              <button class="btn btn-sm btn-outline ga-bg-btn active" data-bg="dark">深木</button>
+              <button class="btn btn-sm btn-outline ga-bg-btn" data-bg="checker">棋盘格</button>
+              <button class="btn btn-sm btn-outline ga-bg-btn" data-bg="parchment">羊皮纸</button>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; min-width:160px;">
+              <span class="hint" style="margin:0;">缩放</span>
+              <input type="range" id="gaZoom" min="0.4" max="2.2" step="0.05" value="1.0" />
+            </div>
+          </div>
+
+          <div id="gaStage" class="ga-stage bg-dark">
+            <span class="hint">点击左侧槽位或右侧候选即可大图对比</span>
+          </div>
+          <div id="gaPreviewPath" class="meta-bar"></div>
+
+          <div class="btn-row" style="margin-top:10px;">
+            <button id="btnGaApply" class="btn btn-primary" disabled>设为游戏当前使用</button>
+            <button id="btnGaReset" class="btn btn-outline" disabled>恢复程序化默认</button>
+          </div>
+
+          <div class="divider"></div>
+          <h3>直接导入到当前槽位</h3>
+          <div class="grid-2-compact" style="margin-top:8px;">
+            <div>
+              <div class="form-row">
+                <label>方式 A：上传本地图片 / 音频文件</label>
+                <input type="file" id="gaUploadFile" accept=".png,.jpg,.jpeg,.webp,.svg,.wav,.ogg,.mp3" />
+              </div>
+              <div class="btn-row" style="align-items:center;">
+                <label class="checkbox-inline" style="margin:0;">
+                  <input type="checkbox" id="gaUploadApplyNow" checked />
+                  导入后立即启用
+                </label>
+                <button id="btnGaUpload" class="btn btn-sm btn-primary">上传并入库</button>
+              </div>
+            </div>
+            <div>
+              <div class="form-row">
+                <label>方式 B：从本工作台当前项目已加工资产导入</label>
+                <select id="gaStudioAssetSelect"></select>
+              </div>
+              <div class="btn-row">
+                <button id="btnGaImportStudio" class="btn btn-sm btn-outline">一键导入到当前槽位</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Candidate cards -->
+        <div class="card">
+          <div class="card-header-row">
+            <h2>候选版本对比</h2>
+            <span id="gaCandCount" class="hint" style="margin:0;">0 个候选</span>
+          </div>
+          <div id="gaCandidateGrid" class="ga-cand-grid"></div>
         </div>
       </div>
     </section>

@@ -3,12 +3,15 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import re
+import shutil
 import zipfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -165,6 +168,25 @@ class RigExportBody(BaseModel):
     godot_res_dir: str = "res://assets/rigs"
     direct_write_godot: bool = False
     godot_project_dir: str = ""
+
+
+class GameAssetSelectBody(BaseModel):
+    slot_id: str
+    res_path: str
+    project_dir: str = ""
+
+
+class GameAssetResetBody(BaseModel):
+    slot_id: str
+    project_dir: str = ""
+
+
+class GameAssetImportFromStudioBody(BaseModel):
+    project_id: str
+    rel_path: str
+    slot_id: str
+    apply_now: bool = True
+    project_dir: str = ""
 
 
 def _safe_action_name(action_name: str) -> str:
@@ -841,6 +863,9 @@ async def api_rig_slice(
     min_area: int = Form(250),
     padding: int = Form(4),
     denoise_specks: bool = Form(False),
+    split_strategy: str = Form("auto"),
+    neck_ratio: float = Form(0.40),
+    hip_ratio: float = Form(0.69),
 ) -> dict[str, Any]:
     try:
         proj = get_project(project_id)
@@ -864,6 +889,9 @@ async def api_rig_slice(
         min_area=min_area,
         padding=padding,
         denoise_specks=denoise_specks,
+        split_strategy=split_strategy,
+        neck_ratio=neck_ratio,
+        hip_ratio=hip_ratio,
     )
     if not parts_raw:
         raise HTTPException(status_code=400, detail="未检测到有效的独立拆件，请检查背景抠图参数或 min_area 阈值")
@@ -890,14 +918,19 @@ async def api_rig_slice(
             }
         )
 
-    root_id = next((p["id"] for p in parts_meta if p["parent_id"] == ""), parts_meta[0]["id"])
+    root_part = next((p for p in parts_meta if p["parent_id"] == ""), parts_meta[0])
+    root_id = root_part["id"]
+    hand_part = next((p for p in parts_meta if "arm_front" in p["name"] or "arm_r" in p["name"]), None)
+    if hand_part is not None:
+        hx0, hy0, hw, hh = hand_part["sheet_bbox"]
+        wpn_slot = {"name": "weapon_slot", "parent_id": hand_part["id"], "pos_x": round(hx0 + hw * 0.72, 1), "pos_y": round(hy0 + hh * 0.72, 1)}
+    else:
+        wpn_slot = {"name": "weapon_slot", "parent_id": root_id, "pos_x": round(float(root_part["pos_x"]) + 48.0, 1), "pos_y": round(float(root_part["pos_y"]), 1)}
+    fl_slot = {"name": "flask_slot", "parent_id": root_id, "pos_x": round(float(root_part["pos_x"]) - 28.0, 1), "pos_y": round(float(root_part["pos_y"]) + 16.0, 1)}
     rig_data = {
         "sheet_size": [sw, sh],
         "parts": parts_meta,
-        "slots": [
-            {"name": "weapon_slot", "parent_id": root_id, "pos_x": round(sw * 0.5 + 48, 1), "pos_y": round(sh * 0.5, 1)},
-            {"name": "flask_slot", "parent_id": root_id, "pos_x": round(sw * 0.5 - 32, 1), "pos_y": round(sh * 0.5 + 16, 1)},
-        ],
+        "slots": [wpn_slot, fl_slot],
     }
     proj["rig"] = rig_data
     save_project(proj)
@@ -977,6 +1010,266 @@ def api_download_export(filename: str) -> FileResponse:
     if not fp.exists():
         raise HTTPException(status_code=404, detail="导出包不存在")
     return FileResponse(fp, filename=safe_name, media_type="application/zip")
+
+
+# ---- Game Asset Studio Screening & Direct Import ----
+
+GAME_ASSET_ALLOWED_EXTS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".svg",
+    ".wav", ".ogg", ".mp3",
+    ".tscn", ".scn", ".glb", ".gltf", ".tres",
+}
+DEFAULT_BREWLAND_GODOT_CANDIDATES = (
+    Path(r"D:\代号：酒世界\game"),
+    Path(r"E:\代号：酒世界\game"),
+)
+
+
+def _resolve_godot_project_dir(override_dir: str = "") -> Path:
+    raw = override_dir.strip()
+    if not raw:
+        raw = str(load_settings().get("godot_project_dir", "")).strip()
+    if raw:
+        p = Path(raw).expanduser().resolve()
+        if (p / "project.godot").is_file():
+            return p
+        raise HTTPException(status_code=400, detail=f"未在目录中找到 project.godot：{p}")
+
+    for cand in DEFAULT_BREWLAND_GODOT_CANDIDATES:
+        if (cand / "project.godot").is_file():
+            return cand.resolve()
+    raise HTTPException(status_code=400, detail="请先填写本地 Godot 4 工程根目录（包含 project.godot）")
+
+
+def _resolve_res_path(proj_dir: Path, res_path: str) -> Path:
+    rp = res_path.strip().replace("\\", "/")
+    if rp.startswith("res://"):
+        rel = rp[6:].lstrip("/")
+    else:
+        rel = rp.lstrip("/")
+    if not rel:
+        raise HTTPException(status_code=400, detail="无效的 res:// 资源路径")
+    base = proj_dir.resolve()
+    target = (base / rel).resolve()
+    if not target.is_relative_to(base):
+        raise HTTPException(status_code=400, detail="路径越界，禁止访问工程外文件")
+    return target
+
+
+def _load_game_manifest_and_overrides(proj_dir: Path) -> tuple[dict[str, Any], Path, dict[str, str], str]:
+    manifest_file = _resolve_res_path(proj_dir, "res://config/asset_studio_manifest.json")
+    if not manifest_file.is_file():
+        raise HTTPException(status_code=404, detail=f"未找到槽位清单：{manifest_file}")
+    try:
+        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"解析 asset_studio_manifest.json 失败: {exc}") from exc
+
+    overrides_res = str(manifest.get("overrides_path") or "res://config/asset_overrides.json")
+    candidates_root = str(manifest.get("candidates_root") or "res://assets/candidates").rstrip("/")
+    overrides_file = _resolve_res_path(proj_dir, overrides_res)
+
+    overrides: dict[str, str] = {}
+    if overrides_file.is_file():
+        try:
+            raw_ov = json.loads(overrides_file.read_text(encoding="utf-8"))
+            if isinstance(raw_ov, dict):
+                overrides = {str(k): str(v) for k, v in raw_ov.items() if str(v).strip()}
+        except Exception:
+            overrides = {}
+    return manifest, overrides_file, overrides, candidates_root
+
+
+def _save_game_overrides(overrides_file: Path, overrides: dict[str, str]) -> None:
+    overrides_file.parent.mkdir(parents=True, exist_ok=True)
+    overrides_file.write_text(
+        json.dumps(overrides, ensure_ascii=False, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+
+
+def _sanitize_asset_filename(orig_name: str, default_ext: str = ".png") -> str:
+    p = Path(orig_name or "asset.png")
+    ext = p.suffix.lower() or default_ext
+    if ext not in GAME_ASSET_ALLOWED_EXTS:
+        raise HTTPException(status_code=400, detail=f"不支持的资产格式: {ext}")
+    stem = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in p.stem)
+    stem = stem.strip("_") or "imported"
+    return f"{stem}{ext}"
+
+
+@app.get("/api/game-assets/catalog")
+def api_game_assets_catalog(project_dir: str = "") -> dict[str, Any]:
+    proj_dir = _resolve_godot_project_dir(project_dir)
+    if project_dir.strip():
+        save_settings({"godot_project_dir": str(proj_dir)})
+    elif not str(load_settings().get("godot_project_dir", "")).strip():
+        save_settings({"godot_project_dir": str(proj_dir)})
+
+    manifest, _ov_file, overrides, candidates_root = _load_game_manifest_and_overrides(proj_dir)
+    categories = [
+        {"id": str(c.get("id", "")), "label": str(c.get("label", c.get("id", "")))}
+        for c in (manifest.get("categories") or [])
+        if isinstance(c, dict) and str(c.get("id", "")).strip()
+    ]
+
+    slots_out: list[dict[str, Any]] = []
+    q_proj = quote(str(proj_dir), safe="")
+    for raw_slot in (manifest.get("slots") or []):
+        if not isinstance(raw_slot, dict):
+            continue
+        sid = str(raw_slot.get("id", "")).strip()
+        if not sid:
+            continue
+        cdir_res = str(raw_slot.get("candidates_dir") or f"{candidates_root}/{sid}").rstrip("/")
+        cdir_abs = _resolve_res_path(proj_dir, cdir_res)
+
+        candidates: list[dict[str, Any]] = []
+        if cdir_abs.is_dir():
+            for fp in sorted(cdir_abs.iterdir(), key=lambda x: x.name.lower()):
+                if not fp.is_file() or fp.name.startswith("."):
+                    continue
+                ext = fp.suffix.lower()
+                if ext not in GAME_ASSET_ALLOWED_EXTS:
+                    continue
+                res_p = f"{cdir_res}/{fp.name}"
+                candidates.append({
+                    "name": fp.name,
+                    "res_path": res_p,
+                    "ext": ext.lstrip("."),
+                    "size_bytes": fp.stat().st_size,
+                    "preview_url": f"/api/game-assets/file?res_path={quote(res_p, safe='')}&project_dir={q_proj}",
+                })
+
+        slots_out.append({
+            "id": sid,
+            "category": str(raw_slot.get("category", "ui")),
+            "kind": str(raw_slot.get("kind", "texture")),
+            "label": str(raw_slot.get("label", sid)),
+            "spec": str(raw_slot.get("spec", "")),
+            "default_path": str(raw_slot.get("default_path", "")),
+            "active_override": overrides.get(sid, ""),
+            "candidates": candidates,
+        })
+
+    return {
+        "project_dir": str(proj_dir),
+        "categories": categories,
+        "overrides": overrides,
+        "slots": slots_out,
+    }
+
+
+_SVG_BARE_AMP_RE = re.compile(r"&(?!amp;|lt;|gt;|quot;|apos;|#[0-9]+;|#x[0-9a-fA-F]+;)")
+
+
+@app.get("/api/game-assets/file")
+def api_game_assets_file(res_path: str, project_dir: str = "") -> Response:
+    proj_dir = _resolve_godot_project_dir(project_dir)
+    fp = _resolve_res_path(proj_dir, res_path)
+    if not fp.is_file():
+        raise HTTPException(status_code=404, detail=f"资源文件不存在: {res_path}")
+    if fp.suffix.lower() == ".svg":
+        raw_svg = fp.read_text(encoding="utf-8", errors="replace")
+        safe_svg = _SVG_BARE_AMP_RE.sub("&amp;", raw_svg)
+        return Response(
+            content=safe_svg.encode("utf-8"),
+            media_type="image/svg+xml",
+            headers={"Cache-Control": "no-store"},
+        )
+    return FileResponse(fp, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/game-assets/select")
+def api_game_assets_select(body: GameAssetSelectBody) -> dict[str, Any]:
+    proj_dir = _resolve_godot_project_dir(body.project_dir)
+    _manifest, ov_file, overrides, _croot = _load_game_manifest_and_overrides(proj_dir)
+    fp = _resolve_res_path(proj_dir, body.res_path)
+    if not fp.is_file():
+        raise HTTPException(status_code=404, detail=f"候选文件不存在: {body.res_path}")
+    overrides[body.slot_id] = body.res_path
+    _save_game_overrides(ov_file, overrides)
+    return {"ok": True, "slot_id": body.slot_id, "res_path": body.res_path, "overrides": overrides}
+
+
+@app.post("/api/game-assets/reset")
+def api_game_assets_reset(body: GameAssetResetBody) -> dict[str, Any]:
+    proj_dir = _resolve_godot_project_dir(body.project_dir)
+    _manifest, ov_file, overrides, _croot = _load_game_manifest_and_overrides(proj_dir)
+    overrides.pop(body.slot_id, None)
+    _save_game_overrides(ov_file, overrides)
+    return {"ok": True, "slot_id": body.slot_id, "overrides": overrides}
+
+
+@app.post("/api/game-assets/upload")
+async def api_game_assets_upload(
+    slot_id: str = Form(...),
+    file: UploadFile = File(...),
+    apply_now: bool = Form(True),
+    project_dir: str = Form(""),
+) -> dict[str, Any]:
+    proj_dir = _resolve_godot_project_dir(project_dir)
+    _manifest, ov_file, overrides, candidates_root = _load_game_manifest_and_overrides(proj_dir)
+    sid = _safe_action_name(slot_id)
+    fname = _sanitize_asset_filename(file.filename or "asset.png")
+    cdir_res = f"{candidates_root}/{sid}"
+    cdir_abs = _resolve_res_path(proj_dir, cdir_res)
+    cdir_abs.mkdir(parents=True, exist_ok=True)
+
+    target = cdir_abs / fname
+    if target.exists():
+        stem = target.stem
+        ext = target.suffix
+        idx = 2
+        while (cdir_abs / f"{stem}_{idx}{ext}").exists():
+            idx += 1
+        fname = f"{stem}_{idx}{ext}"
+        target = cdir_abs / fname
+
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="上传文件为空")
+    target.write_bytes(raw)
+    res_path = f"{cdir_res}/{fname}"
+    if apply_now:
+        overrides[sid] = res_path
+        _save_game_overrides(ov_file, overrides)
+    return {"ok": True, "slot_id": sid, "res_path": res_path, "filename": fname, "overrides": overrides}
+
+
+@app.post("/api/game-assets/import-from-project")
+def api_game_assets_import_from_project(body: GameAssetImportFromStudioBody) -> dict[str, Any]:
+    proj_dir = _resolve_godot_project_dir(body.project_dir)
+    _manifest, ov_file, overrides, candidates_root = _load_game_manifest_and_overrides(proj_dir)
+    try:
+        src = project_file_path(body.project_id, body.rel_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not src.is_file():
+        raise HTTPException(status_code=404, detail="工作台源文件不存在")
+
+    sid = _safe_action_name(body.slot_id)
+    fname = _sanitize_asset_filename(src.name)
+    cdir_res = f"{candidates_root}/{sid}"
+    cdir_abs = _resolve_res_path(proj_dir, cdir_res)
+    cdir_abs.mkdir(parents=True, exist_ok=True)
+
+    target = cdir_abs / fname
+    if target.exists():
+        stem = target.stem
+        ext = target.suffix
+        idx = 2
+        while (cdir_abs / f"{stem}_{idx}{ext}").exists():
+            idx += 1
+        fname = f"{stem}_{idx}{ext}"
+        target = cdir_abs / fname
+
+    shutil.copy2(src, target)
+    res_path = f"{cdir_res}/{fname}"
+    if body.apply_now:
+        overrides[sid] = res_path
+        _save_game_overrides(ov_file, overrides)
+    return {"ok": True, "slot_id": sid, "res_path": res_path, "filename": fname, "overrides": overrides}
 
 
 @app.exception_handler(Exception)

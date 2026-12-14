@@ -36,6 +36,19 @@
       lastY: 0,
       partImgs: new Map(),
     },
+    gameAssets: {
+      loaded: false,
+      projectDir: "",
+      categories: [],
+      slots: [],
+      overrides: {},
+      activeCategory: "all",
+      search: "",
+      selectedSlotId: null,
+      previewResPath: "",
+      bgMode: "dark",
+      zoom: 1.0,
+    },
   };
 
   const $ = (id) => document.getElementById(id);
@@ -78,6 +91,13 @@
       syncExportActionDropdown();
     } else if (tabKey === "step6") {
       renderRigEditor();
+    } else if (tabKey === "step7") {
+      populateStudioAssetsDropdown();
+      if (!state.gameAssets.loaded) {
+        loadGameAssetsCatalog().catch((err) => toast(err.message, true));
+      } else {
+        renderGameAssets();
+      }
     }
   }
 
@@ -151,6 +171,7 @@
     renderStep3();
     syncExportActionDropdown();
     renderRigEditor();
+    populateStudioAssetsDropdown();
   }
 
   function renderActionChips() {
@@ -1218,10 +1239,21 @@ Unity / UE 提示：
     const oy = (h - sh * scale) / 2;
 
     const sorted = [...rig.parts].sort((a, b) => (a.z_index || 0) - (b.z_index || 0));
+    const explode = Boolean($("rigExplodePreview") && $("rigExplodePreview").checked);
+    const rootPt = rig.parts.find((x) => !x.parent_id) || rig.parts[0];
+    const explodeOffset = (pt) => {
+      if (!explode || !rootPt || pt.id === rootPt.id) return { dx: 0, dy: 0 };
+      return {
+        dx: (pt.pos_x - rootPt.pos_x) * 0.35,
+        dy: (pt.pos_y - rootPt.pos_y) * 0.35,
+      };
+    };
+
     sorted.forEach((pt) => {
       const img = state.rigEditor.partImgs.get(`${p.id}:${pt.file}`);
-      const cx = ox + pt.pos_x * scale;
-      const cy = oy + pt.pos_y * scale;
+      const off = explodeOffset(pt);
+      const cx = ox + (pt.pos_x + off.dx) * scale;
+      const cy = oy + (pt.pos_y + off.dy) * scale;
       const dw = pt.width * scale;
       const dh = pt.height * scale;
       const pxOff = pt.pivot_x * scale;
@@ -1236,17 +1268,19 @@ Unity / UE 提示：
       }
     });
 
-    // Draw parent-child bone lines and red pivot dots
+    // Draw parent-child bone lines, red pivot dots, and cyan weapon/flask slot markers
     const byId = new Map(rig.parts.map((x) => [x.id, x]));
     rig.parts.forEach((pt) => {
-      const cx = ox + pt.pos_x * scale;
-      const cy = oy + pt.pos_y * scale;
+      const off = explodeOffset(pt);
+      const cx = ox + (pt.pos_x + off.dx) * scale;
+      const cy = oy + (pt.pos_y + off.dy) * scale;
       if (pt.parent_id && byId.has(pt.parent_id)) {
         const par = byId.get(pt.parent_id);
+        const pOff = explodeOffset(par);
         ctx.strokeStyle = "rgba(52, 211, 153, 0.85)";
         ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.moveTo(ox + par.pos_x * scale, oy + par.pos_y * scale);
+        ctx.moveTo(ox + (par.pos_x + pOff.dx) * scale, oy + (par.pos_y + pOff.dy) * scale);
         ctx.lineTo(cx, cy);
         ctx.stroke();
       }
@@ -1255,18 +1289,39 @@ Unity / UE 提示：
       ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
       ctx.fill();
     });
+
+    (rig.slots || []).forEach((sl) => {
+      const par = byId.get(sl.parent_id);
+      const pOff = par ? explodeOffset(par) : { dx: 0, dy: 0 };
+      const sx = ox + (sl.pos_x + pOff.dx) * scale;
+      const sy = oy + (sl.pos_y + pOff.dy) * scale;
+      ctx.strokeStyle = "#22d3ee";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = "#22d3ee";
+      ctx.font = "11px sans-serif";
+      ctx.fillText(sl.name, sx + 8, sy + 4);
+    });
   }
 
   function wireRigEvents() {
+    if ($("rigExplodePreview")) {
+      $("rigExplodePreview").onchange = () => drawRigCanvas();
+    }
     $("btnSliceRigSheet").onclick = async () => {
       if (!state.currentProject) return;
       const f = $("rigSheetInput").files[0];
-      if (!f) { toast("请先选择 Banana 3 拆件图", true); return; }
+      if (!f) { toast("请先选择角色立绘或拆件图", true); return; }
       const fd = new FormData();
       fd.append("image", f);
       fd.append("mode", $("rigSliceMode").value);
+      fd.append("split_strategy", $("rigSplitStrategy") ? $("rigSplitStrategy").value : "auto");
+      fd.append("neck_ratio", String((Number($("rigNeckRatio") ? $("rigNeckRatio").value : 40) || 40) / 100));
+      fd.append("hip_ratio", String((Number($("rigHipRatio") ? $("rigHipRatio").value : 69) || 69) / 100));
       $("btnSliceRigSheet").disabled = true;
-      toast("正在进行连通域自动切片…");
+      toast("正在智能识别并自动拆件…");
       try {
         const res = await api(`/api/projects/${encodeURIComponent(state.currentProject.id)}/rig/slice`, {
           method: "POST",
@@ -1353,6 +1408,311 @@ Unity / UE 提示：
         toast(err.message, true);
       } finally {
         $("btnExportRig").disabled = false;
+      }
+    };
+
+    wireGameAssetsEvents();
+  }
+
+  // ---- Tab 7: Game Asset Screening & Direct Import ----
+  function populateStudioAssetsDropdown() {
+    const sel = $("gaStudioAssetSelect");
+    if (!sel) return;
+    sel.innerHTML = "";
+    const p = state.currentProject;
+    const opts = [];
+    if (p && p.preprocessed_reference) {
+      opts.push({ rel: p.preprocessed_reference, label: `立绘预处理参考图 (${p.preprocessed_reference.split("/").pop()})` });
+    }
+    if (p && p.raw_reference) {
+      opts.push({ rel: p.raw_reference, label: `原始立绘 (${p.raw_reference.split("/").pop()})` });
+    }
+    if (p && Array.isArray(p.static_assets)) {
+      p.static_assets.forEach((it) => {
+        opts.push({ rel: it.rel_path, label: `Tab 5 批处理: ${it.filename} (${it.width}×${it.height})` });
+      });
+    }
+    if (opts.length === 0) {
+      const o = document.createElement("option");
+      o.value = "";
+      o.textContent = "当前角色暂无已加工资产（先去 Tab 1/5 生成）";
+      sel.appendChild(o);
+      return;
+    }
+    opts.forEach((it) => {
+      const o = document.createElement("option");
+      o.value = it.rel;
+      o.textContent = it.label;
+      sel.appendChild(o);
+    });
+  }
+
+  function currentGameSlot() {
+    return state.gameAssets.slots.find((s) => s.id === state.gameAssets.selectedSlotId) || null;
+  }
+
+  async function loadGameAssetsCatalog(explicitDir = null) {
+    const dirVal = explicitDir !== null ? explicitDir : ($("gaProjectDir").value.trim());
+    const q = dirVal ? `?project_dir=${encodeURIComponent(dirVal)}` : "";
+    const data = await api(`/api/game-assets/catalog${q}`);
+    state.gameAssets.loaded = true;
+    state.gameAssets.projectDir = data.project_dir || "";
+    state.gameAssets.categories = data.categories || [];
+    state.gameAssets.slots = data.slots || [];
+    state.gameAssets.overrides = data.overrides || {};
+    $("gaProjectDir").value = state.gameAssets.projectDir;
+    $("gaStatus").textContent = `已联动 ${state.gameAssets.slots.length} 个游戏槽位 · ${Object.keys(state.gameAssets.overrides).length} 项生效覆盖`;
+    if (!currentGameSlot() && state.gameAssets.slots.length > 0) {
+      const preferred = state.gameAssets.slots.find((s) => s.category === "art_style") || state.gameAssets.slots[0];
+      state.gameAssets.selectedSlotId = preferred.id;
+      if (state.gameAssets.activeCategory === "all" && preferred.category === "art_style") {
+        state.gameAssets.activeCategory = "art_style";
+      }
+      state.gameAssets.previewResPath = preferred.active_override || (preferred.candidates[0] && preferred.candidates[0].res_path) || "";
+    } else {
+      const cur = currentGameSlot();
+      if (cur && !cur.candidates.some((c) => c.res_path === state.gameAssets.previewResPath)) {
+        state.gameAssets.previewResPath = cur.active_override || (cur.candidates[0] && cur.candidates[0].res_path) || "";
+      }
+    }
+    renderGameAssets();
+  }
+
+  function renderGameAssets() {
+    const ga = state.gameAssets;
+    const catBar = $("gaCategoryTabs");
+    catBar.innerHTML = "";
+    const cats = [{ id: "all", label: "全部" }, ...ga.categories];
+    cats.forEach((c) => {
+      const b = document.createElement("button");
+      b.className = `ga-cat-pill ${ga.activeCategory === c.id ? "active" : ""}`;
+      b.textContent = c.label;
+      b.onclick = () => {
+        ga.activeCategory = c.id;
+        const firstMatch = ga.slots.find((s) => c.id === "all" || s.category === c.id);
+        if (firstMatch && (!currentGameSlot() || (c.id !== "all" && currentGameSlot().category !== c.id))) {
+          ga.selectedSlotId = firstMatch.id;
+          ga.previewResPath = firstMatch.active_override || (firstMatch.candidates[0] && firstMatch.candidates[0].res_path) || "";
+        }
+        renderGameAssets();
+      };
+      catBar.appendChild(b);
+    });
+
+    const listEl = $("gaSlotList");
+    listEl.innerHTML = "";
+    const kw = (ga.search || "").trim().toLowerCase();
+    const filtered = ga.slots.filter((s) => {
+      if (ga.activeCategory !== "all" && s.category !== ga.activeCategory) return false;
+      if (!kw) return true;
+      return s.id.toLowerCase().includes(kw) || s.label.toLowerCase().includes(kw);
+    });
+    filtered.forEach((s) => {
+      const btn = document.createElement("button");
+      btn.className = `ga-slot-item ${s.id === ga.selectedSlotId ? "selected" : ""}`;
+      const dotCls = s.active_override ? "is-active" : (s.candidates.length > 0 ? "has-cands" : "");
+      btn.innerHTML = `
+        <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${s.label}</span>
+        <span style="display:flex; align-items:center; gap:6px; flex-shrink:0;">
+          <span class="hint" style="margin:0;">${s.candidates.length}</span>
+          <span class="ga-slot-dot ${dotCls}"></span>
+        </span>
+      `;
+      btn.onclick = () => {
+        ga.selectedSlotId = s.id;
+        ga.previewResPath = s.active_override || (s.candidates[0] && s.candidates[0].res_path) || "";
+        renderGameAssets();
+      };
+      listEl.appendChild(btn);
+    });
+
+    renderGameAssetStage();
+    renderGameAssetCandidates();
+  }
+
+  function renderGameAssetStage() {
+    const ga = state.gameAssets;
+    const slot = currentGameSlot();
+    const stage = $("gaStage");
+    stage.className = `ga-stage bg-${ga.bgMode}`;
+    if (!slot) {
+      $("gaSlotTitle").textContent = "请选择左侧游戏槽位";
+      $("gaSlotSpec").textContent = "";
+      $("gaActiveBadge").textContent = "未选择";
+      $("gaActiveBadge").className = "ga-badge";
+      $("gaPreviewPath").textContent = "";
+      $("btnGaApply").disabled = true;
+      $("btnGaReset").disabled = true;
+      stage.innerHTML = `<span class="hint">点击左侧槽位或右侧候选即可大图对比</span>`;
+      return;
+    }
+
+    $("gaSlotTitle").textContent = `${slot.label} (${slot.id})`;
+    $("gaSlotSpec").textContent = `分类: ${slot.category} · 规格: ${slot.spec || slot.kind}`;
+    if (slot.active_override) {
+      $("gaActiveBadge").textContent = `已启用: ${slot.active_override.split("/").pop()}`;
+      $("gaActiveBadge").className = "ga-badge active";
+    } else {
+      $("gaActiveBadge").textContent = "当前: 默认程序化资产";
+      $("gaActiveBadge").className = "ga-badge";
+    }
+
+    const cand = slot.candidates.find((c) => c.res_path === ga.previewResPath) || slot.candidates[0] || null;
+    if (cand) ga.previewResPath = cand.res_path;
+    $("btnGaApply").disabled = !cand || cand.res_path === slot.active_override;
+    $("btnGaReset").disabled = !slot.active_override;
+
+    if (!cand) {
+      $("gaPreviewPath").textContent = `候选目录: assets/candidates/${slot.id}/ (暂无候选文件，可在下方上传或从工作台导入)`;
+      stage.innerHTML = `<span class="hint">暂无候选资源 · 可从下方直接上传图片/音频入库</span>`;
+      return;
+    }
+
+    $("gaPreviewPath").textContent = `${cand.res_path} · ${(cand.size_bytes / 1024).toFixed(1)} KB`;
+    const url = `${cand.preview_url}&t=${Date.now()}`;
+    if (["png", "jpg", "jpeg", "webp", "svg"].includes(cand.ext)) {
+      stage.innerHTML = `<img src="${url}" style="transform: scale(${ga.zoom});" alt="${cand.name}" />`;
+    } else if (["wav", "ogg", "mp3"].includes(cand.ext)) {
+      stage.innerHTML = `<div style="text-align:center; width:85%;"><div style="margin-bottom:10px; font-weight:600;">${cand.name}</div><audio controls src="${url}" style="width:100%;"></audio></div>`;
+    } else {
+      stage.innerHTML = `<div style="text-align:center;"><div style="font-weight:600; margin-bottom:6px;">${cand.name}</div><div class="hint">${cand.ext.toUpperCase()} 场景 / 模型资产 · 请在 Godot 编辑器内预览</div></div>`;
+    }
+  }
+
+  function renderGameAssetCandidates() {
+    const ga = state.gameAssets;
+    const slot = currentGameSlot();
+    const grid = $("gaCandidateGrid");
+    grid.innerHTML = "";
+    if (!slot) {
+      $("gaCandCount").textContent = "0 个候选";
+      return;
+    }
+    $("gaCandCount").textContent = `${slot.candidates.length} 个候选`;
+    slot.candidates.forEach((cand) => {
+      const isSel = cand.res_path === ga.previewResPath;
+      const isActive = cand.res_path === slot.active_override;
+      const card = document.createElement("div");
+      card.className = `ga-cand-card ${isSel ? "selected" : ""} ${isActive ? "active-override" : ""}`;
+      let thumbHtml = `<span class="hint">${cand.ext.toUpperCase()}</span>`;
+      if (["png", "jpg", "jpeg", "webp", "svg"].includes(cand.ext)) {
+        thumbHtml = `<img src="${cand.preview_url}" alt="${cand.name}" />`;
+      } else if (["wav", "ogg", "mp3"].includes(cand.ext)) {
+        thumbHtml = `<span style="font-size:22px;">🔊</span>`;
+      }
+      card.innerHTML = `
+        <div class="ga-cand-thumb">${thumbHtml}</div>
+        <div class="ga-cand-meta">
+          <div class="ga-cand-name">${cand.name}</div>
+          ${isActive ? `<div class="ga-cand-tag">✓ 游戏当前启用</div>` : `<div class="hint" style="margin:0;">${(cand.size_bytes / 1024).toFixed(1)} KB</div>`}
+        </div>
+      `;
+      card.onclick = () => {
+        ga.previewResPath = cand.res_path;
+        renderGameAssetStage();
+        renderGameAssetCandidates();
+      };
+      grid.appendChild(card);
+    });
+  }
+
+  function wireGameAssetsEvents() {
+    $("btnGaRefresh").onclick = () => {
+      loadGameAssetsCatalog($("gaProjectDir").value.trim()).then(() => toast("游戏槽位目录已刷新")).catch((err) => toast(err.message, true));
+    };
+    $("gaSearch").oninput = () => {
+      state.gameAssets.search = $("gaSearch").value;
+      renderGameAssets();
+    };
+    document.querySelectorAll(".ga-bg-btn").forEach((b) => {
+      b.onclick = () => {
+        state.gameAssets.bgMode = b.dataset.bg;
+        document.querySelectorAll(".ga-bg-btn").forEach((x) => x.classList.toggle("active", x === b));
+        renderGameAssetStage();
+      };
+    });
+    $("gaZoom").oninput = () => {
+      state.gameAssets.zoom = Number($("gaZoom").value);
+      const img = $("gaStage").querySelector("img");
+      if (img) img.style.transform = `scale(${state.gameAssets.zoom})`;
+    };
+    $("btnGaApply").onclick = async () => {
+      const slot = currentGameSlot();
+      if (!slot || !state.gameAssets.previewResPath) return;
+      try {
+        await api("/api/game-assets/select", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            slot_id: slot.id,
+            res_path: state.gameAssets.previewResPath,
+            project_dir: state.gameAssets.projectDir,
+          }),
+        });
+        await loadGameAssetsCatalog(state.gameAssets.projectDir);
+        toast(`已应用到游戏槽位：${slot.label}`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+    $("btnGaReset").onclick = async () => {
+      const slot = currentGameSlot();
+      if (!slot) return;
+      try {
+        await api("/api/game-assets/reset", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ slot_id: slot.id, project_dir: state.gameAssets.projectDir }),
+        });
+        await loadGameAssetsCatalog(state.gameAssets.projectDir);
+        toast(`已恢复默认资产：${slot.label}`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+    $("btnGaUpload").onclick = async () => {
+      const slot = currentGameSlot();
+      if (!slot) { toast("请先选择左侧目标槽位", true); return; }
+      const f = $("gaUploadFile").files[0];
+      if (!f) { toast("请先选择要上传的本地文件", true); return; }
+      const fd = new FormData();
+      fd.append("slot_id", slot.id);
+      fd.append("file", f);
+      fd.append("apply_now", $("gaUploadApplyNow").checked ? "true" : "false");
+      fd.append("project_dir", state.gameAssets.projectDir);
+      try {
+        const res = await api("/api/game-assets/upload", { method: "POST", body: fd });
+        state.gameAssets.previewResPath = res.res_path;
+        await loadGameAssetsCatalog(state.gameAssets.projectDir);
+        toast(`已入库到 ${slot.id}/${res.filename}`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+    $("btnGaImportStudio").onclick = async () => {
+      const slot = currentGameSlot();
+      const rel = $("gaStudioAssetSelect").value;
+      if (!slot || !state.currentProject || !rel) {
+        toast("请先确保已选中槽位且当前项目有可导入素材", true);
+        return;
+      }
+      try {
+        const res = await api("/api/game-assets/import-from-project", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            project_id: state.currentProject.id,
+            rel_path: rel,
+            slot_id: slot.id,
+            apply_now: $("gaUploadApplyNow").checked,
+            project_dir: state.gameAssets.projectDir,
+          }),
+        });
+        state.gameAssets.previewResPath = res.res_path;
+        await loadGameAssetsCatalog(state.gameAssets.projectDir);
+        toast(`已从工作台一键导入：${res.filename}`);
+      } catch (err) {
+        toast(err.message, true);
       }
     };
   }

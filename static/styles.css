@@ -312,3 +312,95 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   width: 44px; height: 44px; object-fit: contain;
   border-radius: 5px; border: 1px solid var(--border);
 }
+
+/* ---- Tab 7: Game Asset Screening & Direct Import ---- */
+.ga-connect-row {
+  display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap;
+}
+.ga-cat-bar {
+  display: flex; gap: 6px; flex-wrap: wrap; margin-top: 12px;
+}
+.ga-cat-pill {
+  background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+  border-radius: 999px; padding: 5px 12px; font-size: 12px; cursor: pointer; font-weight: 600;
+}
+.ga-cat-pill:hover { color: var(--text); border-color: var(--accent); }
+.ga-cat-pill.active { background: rgba(76, 194, 255, 0.16); color: var(--accent); border-color: var(--accent); }
+
+.ga-layout {
+  display: grid;
+  grid-template-columns: 270px minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+@media (max-width: 1180px) {
+  .ga-layout { grid-template-columns: minmax(0, 1fr); }
+}
+
+.ga-slot-list {
+  max-height: 580px; overflow-y: auto; display: flex; flex-direction: column; gap: 5px;
+}
+.ga-slot-item {
+  width: 100%; text-align: left; background: var(--panel-2);
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+  color: var(--text); cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 12px;
+}
+.ga-slot-item:hover { border-color: var(--accent); }
+.ga-slot-item.selected { border-color: var(--accent); background: rgba(76, 194, 255, 0.12); }
+.ga-slot-dot {
+  width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: #4b5563;
+}
+.ga-slot-dot.has-cands { background: #fbbf24; }
+.ga-slot-dot.is-active { background: var(--success); box-shadow: 0 0 8px rgba(52, 211, 153, 0.7); }
+
+.ga-badge {
+  font-size: 11px; padding: 3px 9px; border-radius: 999px;
+  background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+}
+.ga-badge.active { background: rgba(52, 211, 153, 0.16); border-color: var(--success); color: var(--success); }
+
+.ga-stage-toolbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  flex-wrap: wrap; margin: 10px 0 8px;
+}
+.ga-bg-btn.active { border-color: var(--accent); color: var(--accent); }
+.ga-stage {
+  height: 330px; border-radius: 10px; border: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: center; overflow: hidden; padding: 12px;
+}
+.ga-stage.bg-dark { background: #14100d; }
+.ga-stage.bg-checker {
+  background-color: #2f2c29;
+  background-image: linear-gradient(45deg, #3e3a36 25%, transparent 25%),
+    linear-gradient(-45deg, #3e3a36 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #3e3a36 75%),
+    linear-gradient(-45deg, transparent 75%, #3e3a36 75%);
+  background-size: 24px 24px;
+  background-position: 0 0, 0 12px, 12px -12px, -12px 0;
+}
+.ga-stage.bg-parchment { background: #eadbc1; color: #3a2a1e; }
+.ga-stage img {
+  max-width: 100%; max-height: 100%; object-fit: contain; transition: transform 0.12s ease;
+}
+
+.ga-cand-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px; max-height: 580px; overflow-y: auto;
+}
+.ga-cand-card {
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 9px;
+  overflow: hidden; cursor: pointer; display: flex; flex-direction: column;
+}
+.ga-cand-card:hover { border-color: var(--accent); }
+.ga-cand-card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.ga-cand-card.active-override { border-color: var(--success); box-shadow: 0 0 0 1px var(--success); }
+.ga-cand-thumb {
+  height: 104px; background: #12161e; display: flex; align-items: center; justify-content: center; overflow: hidden; padding: 4px;
+}
+.ga-cand-thumb img { width: 100%; height: 100%; object-fit: contain; }
+.ga-cand-meta {
+  padding: 6px 8px; font-size: 11px; display: flex; flex-direction: column; gap: 3px;
+}
+.ga-cand-name { word-break: break-all; color: var(--text); font-weight: 600; }
+.ga-cand-tag { color: var(--success); font-weight: 700; }

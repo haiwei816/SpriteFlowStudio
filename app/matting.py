@@ -859,6 +859,200 @@ def process_static_asset(
     }
 
 
+def _tight_crop_part(rgba_img: Image.Image, mask_u8: np.ndarray, padding: int = 4) -> tuple[Image.Image, list[int], int] | None:
+    ys, xs = np.where(mask_u8 > 25)
+    area = int(len(xs))
+    if area < 80:
+        return None
+    w_img, h_img = rgba_img.size
+    x0 = max(0, int(xs.min()) - padding)
+    y0 = max(0, int(ys.min()) - padding)
+    x1 = min(w_img, int(xs.max()) + 1 + padding)
+    y1 = min(h_img, int(ys.max()) + 1 + padding)
+
+    arr = np.array(rgba_img).copy()
+    sub_rgba = arr[y0:y1, x0:x1].copy()
+    sub_mask = mask_u8[y0:y1, x0:x1]
+    sub_rgba[:, :, 3] = np.minimum(sub_rgba[:, :, 3], sub_mask)
+    part_img = Image.fromarray(sub_rgba, mode="RGBA")
+    return part_img, [x0, y0, x1 - x0, y1 - y0], area
+
+
+def decompose_whole_character(
+    rgba_img: Image.Image,
+    alpha: np.ndarray,
+    bbox: tuple[int, int, int, int],
+    neck_ratio: float = 0.40,
+    hip_ratio: float = 0.69,
+    overlap_px: int = 8,
+    padding: int = 4,
+) -> list[dict[str, Any]]:
+    """Auto-decompose a single full-body character sprite into modular skeletal parts with joint overlap."""
+    bx, by, bw, bh = bbox
+    fg = (alpha > 25).astype(np.uint8)
+    sheet_h, sheet_w = fg.shape
+
+    # 1. Refine neck cut row (narrowest horizontal span near configured neck_ratio)
+    neck_guess = by + int(round(float(np.clip(neck_ratio, 0.22, 0.55)) * bh))
+    ny_lo = max(by + int(0.28 * bh), neck_guess - int(0.08 * bh))
+    ny_hi = min(by + int(0.52 * bh), neck_guess + int(0.08 * bh))
+    best_neck_y = neck_guess
+    best_span = 10**9
+    for y in range(ny_lo, max(ny_lo + 1, ny_hi)):
+        xs = np.where(fg[y, bx:bx + bw] > 0)[0]
+        if len(xs) > 4:
+            span = int(xs.max() - xs.min())
+            if span < best_span:
+                best_span = span
+                best_neck_y = y
+    neck_y = int(round(0.5 * neck_guess + 0.5 * best_neck_y))
+
+    # 2. Refine hip cut row (where legs begin to separate)
+    hip_guess = by + int(round(float(np.clip(hip_ratio, 0.56, 0.84)) * bh))
+    hy_lo = max(neck_y + int(0.15 * bh), hip_guess - int(0.06 * bh))
+    hy_hi = min(by + int(0.84 * bh), hip_guess + int(0.08 * bh))
+    hip_y = hip_guess
+    for y in range(hy_lo, max(hy_lo + 1, hy_hi)):
+        row_seg = fg[y, bx:bx + bw]
+        num_c, _ = cv2.connectedComponents(row_seg.reshape(1, -1), connectivity=8)
+        if num_c >= 3:  # background + >=2 leg components
+            hip_y = y
+            break
+    hip_y = int(round(0.55 * hip_guess + 0.45 * hip_y))
+
+    # 3. Torso median bounds inside [neck_y .. hip_y] (ignores wide hat brims!)
+    row_lefts: list[int] = []
+    row_rights: list[int] = []
+    for y in range(neck_y, max(neck_y + 1, hip_y)):
+        xs = np.where(fg[y, bx:bx + bw] > 0)[0]
+        if len(xs) > 4:
+            row_lefts.append(bx + int(xs.min()))
+            row_rights.append(bx + int(xs.max()))
+    torso_l = int(np.median(row_lefts)) if row_lefts else (bx + int(0.2 * bw))
+    torso_r = int(np.median(row_rights)) if row_rights else (bx + int(0.8 * bw))
+    body_w = max(24, torso_r - torso_l)
+    torso_cx = int(round((torso_l + torso_r) * 0.5))
+    core_l = int(round(torso_l + 0.28 * body_w))
+    core_r = int(round(torso_r - 0.24 * body_w))
+    if core_r - core_l < 16:
+        core_l = torso_cx - 12
+        core_r = torso_cx + 12
+
+    # 4. Find leg separation X below hip_y
+    sx_lo = max(bx, torso_l + int(0.20 * body_w))
+    sx_hi = min(bx + bw, torso_r - int(0.15 * body_w))
+    leg_split_x = torso_cx
+    if sx_hi > sx_lo + 4 and hip_y < by + bh - 4:
+        col_sums = fg[hip_y:by + bh, sx_lo:sx_hi].sum(axis=0)
+        leg_split_x = sx_lo + int(np.argmin(col_sums))
+
+    ov = max(4, overlap_px)
+    ov_h = max(2, ov // 2)
+
+    def _rect_mask(x_a: int, y_a: int, x_b: int, y_b: int) -> np.ndarray:
+        m = np.zeros((sheet_h, sheet_w), dtype=np.uint8)
+        xa = max(0, x_a)
+        ya = max(0, y_a)
+        xb = min(sheet_w, x_b)
+        yb = min(sheet_h, y_b)
+        if xb > xa and yb > ya:
+            m[ya:yb, xa:xb] = alpha[ya:yb, xa:xb]
+        return m
+
+    specs = [
+        {
+            "name": "torso",
+            "mask": _rect_mask(core_l - ov_h, neck_y - ov_h, core_r + ov_h, hip_y + ov_h),
+            "z_index": 2,
+            "is_root": True,
+            "pivot_mode": "center",
+        },
+        {
+            "name": "head",
+            "mask": _rect_mask(bx, by, bx + bw, neck_y + ov),
+            "z_index": 4,
+            "is_root": False,
+            "pivot_mode": "neck",
+        },
+        {
+            "name": "cape_back",
+            "mask": _rect_mask(bx, neck_y - ov_h, core_l + ov_h, hip_y + int(0.14 * bh)),
+            "z_index": 0,
+            "is_root": False,
+            "pivot_mode": "shoulder_r",
+        },
+        {
+            "name": "arm_front",
+            "mask": _rect_mask(core_r - ov_h, neck_y - ov_h, bx + bw, hip_y + ov),
+            "z_index": 5,
+            "is_root": False,
+            "pivot_mode": "shoulder_l",
+        },
+        {
+            "name": "leg_l",
+            "mask": _rect_mask(bx, hip_y - ov_h, leg_split_x + ov_h, by + bh),
+            "z_index": 1,
+            "is_root": False,
+            "pivot_mode": "hip",
+        },
+        {
+            "name": "leg_r",
+            "mask": _rect_mask(leg_split_x - ov_h, hip_y - ov_h, bx + bw, by + bh),
+            "z_index": 3,
+            "is_root": False,
+            "pivot_mode": "hip",
+        },
+    ]
+
+    parts: list[dict[str, Any]] = []
+    root_id = "part_00"
+    for sp in specs:
+        cropped = _tight_crop_part(rgba_img, sp["mask"], padding=padding)
+        if cropped is None:
+            continue
+        part_img, [x0, y0, pw, ph], area = cropped
+        idx = len(parts)
+        pid = f"part_{idx:02d}"
+        if sp["is_root"]:
+            root_id = pid
+
+        pm = sp["pivot_mode"]
+        if pm == "neck":
+            piv_x = round(min(max(6.0, float(torso_cx - x0)), pw - 6.0), 1)
+            piv_y = round(max(6.0, float(neck_y - y0)), 1)
+        elif pm == "shoulder_r":
+            piv_x = round(max(6.0, pw - 10.0), 1)
+            piv_y = round(min(ph * 0.35, 16.0), 1)
+        elif pm == "shoulder_l":
+            piv_x = round(min(10.0, pw * 0.25), 1)
+            piv_y = round(min(ph * 0.25, 16.0), 1)
+        elif pm == "hip":
+            piv_x = round(pw * 0.5, 1)
+            piv_y = round(min(10.0, ph * 0.2), 1)
+        else:
+            piv_x = round(pw * 0.5, 1)
+            piv_y = round(ph * 0.5, 1)
+
+        parts.append(
+            {
+                "id": pid,
+                "name": sp["name"],
+                "image": part_img,
+                "width": pw,
+                "height": ph,
+                "area": area,
+                "sheet_bbox": [x0, y0, pw, ph],
+                "pos_x": round(x0 + piv_x, 1),
+                "pos_y": round(y0 + piv_y, 1),
+                "pivot_x": piv_x,
+                "pivot_y": piv_y,
+                "parent_id": "" if sp["is_root"] else root_id,
+                "z_index": sp["z_index"],
+            }
+        )
+    return parts
+
+
 def slice_parts_sheet(
     image_bytes: bytes,
     mode: str = "chroma",
@@ -870,8 +1064,11 @@ def slice_parts_sheet(
     min_area: int = 250,
     padding: int = 4,
     denoise_specks: bool = False,
+    split_strategy: str = "auto",
+    neck_ratio: float = 0.40,
+    hip_ratio: float = 0.69,
 ) -> tuple[list[dict[str, Any]], tuple[int, int]]:
-    """Extract separated 2D skeletal body parts from a modular sheet using connected components."""
+    """Extract separated 2D skeletal body parts from either a modular sheet or a single whole-body sprite."""
     pil_src = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
     arr_rgba = np.array(pil_src)
     alpha_existing = arr_rgba[:, :, 3]
@@ -910,6 +1107,20 @@ def slice_parts_sheet(
         if area < min_area or w < 8 or h < 8:
             continue
         raw_boxes.append((x, y, w, h, area))
+
+    if split_strategy == "whole_body" or (split_strategy == "auto" and len(raw_boxes) == 1):
+        ys_all, xs_all = np.where(fg_bin > 0)
+        if len(xs_all) > 0 and len(ys_all) > 0:
+            bx = int(xs_all.min())
+            by = int(ys_all.min())
+            bw = int(xs_all.max() - bx + 1)
+            bh = int(ys_all.max() - by + 1)
+            whole_parts = decompose_whole_character(
+                rgba_img, alpha, (bx, by, bw, bh),
+                neck_ratio=neck_ratio, hip_ratio=hip_ratio, padding=padding,
+            )
+            if whole_parts:
+                return whole_parts, (sheet_w, sheet_h)
 
     raw_boxes.sort(key=lambda b: (b[1] // 80, b[0]))
     default_names = ["head", "torso", "arm_l", "arm_r", "leg_l", "leg_r", "weapon", "flask"]
