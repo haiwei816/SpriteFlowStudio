@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import io
 import json
 import re
 import shutil
+import uuid
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -37,10 +40,12 @@ from .matting import (
     inspect_video,
     process_static_asset,
     reapply_mask_edit,
+    reapply_rig_part_mask,
     slice_parts_sheet,
 )
 from .preprocessor import build_character_image_prompt, build_prompt_bundle, preprocess_reference
 from .providers import PROVIDER_REGISTRY, GeminiImageProvider, VideoGenRequest, list_providers
+from .rig_mesh import build_skinned_mesh_rig, recompute_skinned_mesh_weights
 from .storage import (
     create_project,
     delete_project,
@@ -81,6 +86,9 @@ class CharacterPromptBody(BaseModel):
     backdrop_key: str = "green"
     mode: str = "base_idle"
     pose_desc: str = ""
+    rig_preset: str = "standard_8"
+    use_reference: bool = False
+    include_weapon: bool = False
 
 
 class GenerateCharacterBody(BaseModel):
@@ -160,14 +168,35 @@ class ExportAllBody(BaseModel):
 
 
 class RigUpdateBody(BaseModel):
-    parts: list[dict[str, Any]]
+    parts: list[dict[str, Any]] = []
     slots: list[dict[str, Any]] = []
+    rig_mode: str | None = None
+    facing: str | None = None
+    skinned_mesh: dict[str, Any] | None = None
+
+
+class RigPresetSaveBody(BaseModel):
+    name: str
+    preset_id: str | None = None
+    rig_mode: str | None = None
+    facing: str | None = None
+    parts: list[dict[str, Any]] | None = None
+    slots: list[dict[str, Any]] | None = None
+    bones: list[dict[str, Any]] | None = None
+
+
+class RigRecomputeWeightsBody(BaseModel):
+    bones: list[dict[str, Any]]
+    falloff: float = 2.8
+    max_influences: int = 3
 
 
 class RigExportBody(BaseModel):
     godot_res_dir: str = "res://assets/rigs"
     direct_write_godot: bool = False
     godot_project_dir: str = ""
+    export_mode: str = "auto"
+    include_animations: bool = True
 
 
 class GameAssetSelectBody(BaseModel):
@@ -261,6 +290,9 @@ def api_build_character_prompt(body: CharacterPromptBody) -> dict[str, Any]:
         backdrop_key=body.backdrop_key,
         mode=body.mode,
         pose_desc=body.pose_desc,
+        rig_preset=body.rig_preset,
+        use_reference=body.use_reference,
+        include_weapon=body.include_weapon,
     )
 
 
@@ -857,29 +889,89 @@ async def api_static_batch(
 @app.post("/api/projects/{project_id}/rig/slice")
 async def api_rig_slice(
     project_id: str,
-    image: UploadFile = File(...),
+    image: UploadFile | None = File(None),
+    use_existing_image: bool = Form(False),
     mode: str = Form("chroma"),
     key_color: str = Form("auto"),
     min_area: int = Form(250),
     padding: int = Form(4),
     denoise_specks: bool = Form(False),
+    erode_px: int = Form(0),
     split_strategy: str = Form("auto"),
+    facing: str = Form("side_right"),
     neck_ratio: float = Form(0.40),
     hip_ratio: float = Form(0.69),
+    mesh_density: int = Form(18),
+    weight_falloff: float = Form(2.8),
 ) -> dict[str, Any]:
     try:
         proj = get_project(project_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    raw_bytes = await image.read()
+    sheet_path = project_file_path(project_id, "rig/parts_sheet.png")
+    if image is not None:
+        raw_bytes = await image.read()
+        sheet_path.parent.mkdir(parents=True, exist_ok=True)
+        sheet_path.write_bytes(raw_bytes)
+    elif use_existing_image:
+        candidates = [sheet_path]
+        if proj.get("raw_reference"):
+            candidates.append(project_file_path(project_id, proj["raw_reference"]))
+        if proj.get("preprocessed_reference"):
+            candidates.append(project_file_path(project_id, proj["preprocessed_reference"]))
+        chosen = next((cp for cp in candidates if cp.exists() and cp.is_file()), None)
+        if chosen is None:
+            raise HTTPException(status_code=400, detail="当前项目还没有可用的立绘或拆件图，请先上传图片")
+        raw_bytes = chosen.read_bytes()
+        if chosen != sheet_path:
+            sheet_path.parent.mkdir(parents=True, exist_ok=True)
+            sheet_path.write_bytes(raw_bytes)
+    else:
+        raise HTTPException(status_code=400, detail="请先上传角色立绘或拆件图")
+
+    prev_rig = proj.get("rig") or {}
+
+    if split_strategy == "skinned_mesh":
+        try:
+            char_img, skinned_mesh, slots, (sw, sh) = await asyncio.to_thread(
+                build_skinned_mesh_rig,
+                raw_bytes,
+                mode=mode,
+                key_color=key_color,
+                despill_strength=0.90,
+                erode_px=erode_px,
+                denoise_specks=denoise_specks,
+                facing=facing,
+                neck_ratio=neck_ratio,
+                hip_ratio=hip_ratio,
+                mesh_density=mesh_density,
+                weight_falloff=weight_falloff,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        matte_path = project_file_path(project_id, "rig/character_matte.png")
+        matte_path.parent.mkdir(parents=True, exist_ok=True)
+        char_img.save(matte_path)
+
+        rig_data = {
+            "sheet_size": [sw, sh],
+            "rig_mode": "skinned_mesh",
+            "facing": facing,
+            "parts": prev_rig.get("parts", []),
+            "slots": slots,
+            "skinned_mesh": skinned_mesh,
+            "presets": copy.deepcopy(prev_rig.get("presets", [])),
+        }
+        proj["rig"] = rig_data
+        save_project(proj)
+        return {"project": proj, "rig": rig_data}
+
     parts_dir = project_file_path(project_id, "rig/parts")
     parts_dir.mkdir(parents=True, exist_ok=True)
     for old in parts_dir.glob("*.png"):
         old.unlink()
-
-    sheet_path = project_file_path(project_id, "rig/parts_sheet.png")
-    sheet_path.write_bytes(raw_bytes)
 
     parts_raw, (sw, sh) = await asyncio.to_thread(
         slice_parts_sheet,
@@ -892,6 +984,8 @@ async def api_rig_slice(
         split_strategy=split_strategy,
         neck_ratio=neck_ratio,
         hip_ratio=hip_ratio,
+        facing=facing,
+        erode_px=erode_px,
     )
     if not parts_raw:
         raise HTTPException(status_code=400, detail="未检测到有效的独立拆件，请检查背景抠图参数或 min_area 阈值")
@@ -899,13 +993,23 @@ async def api_rig_slice(
     parts_meta: list[dict[str, Any]] = []
     for p in parts_raw:
         fname = f"{p['id']}_{p['name']}.png"
+        src_fname = f"{p['id']}_src.png"
+        mask_fname = f"{p['id']}_mask.png"
         p["image"].save(parts_dir / fname)
+        if p.get("source_image") is not None:
+            p["source_image"].save(parts_dir / src_fname)
+        if p.get("mask_image") is not None:
+            p["mask_image"].save(parts_dir / mask_fname)
         parts_meta.append(
             {
                 "id": p["id"],
                 "name": p["name"],
                 "file": fname,
                 "rel_path": f"rig/parts/{fname}",
+                "source_file": src_fname,
+                "source_rel_path": f"rig/parts/{src_fname}",
+                "mask_file": mask_fname,
+                "mask_rel_path": f"rig/parts/{mask_fname}",
                 "width": p["width"],
                 "height": p["height"],
                 "sheet_bbox": p["sheet_bbox"],
@@ -920,7 +1024,8 @@ async def api_rig_slice(
 
     root_part = next((p for p in parts_meta if p["parent_id"] == ""), parts_meta[0])
     root_id = root_part["id"]
-    hand_part = next((p for p in parts_meta if "arm_front" in p["name"] or "arm_r" in p["name"]), None)
+    front_arm_key = "arm_l" if facing == "side_left" else "arm_r"
+    hand_part = next((p for p in parts_meta if "arm_front" in p["name"] or front_arm_key in p["name"]), None)
     if hand_part is not None:
         hx0, hy0, hw, hh = hand_part["sheet_bbox"]
         wpn_slot = {"name": "weapon_slot", "parent_id": hand_part["id"], "pos_x": round(hx0 + hw * 0.72, 1), "pos_y": round(hy0 + hh * 0.72, 1)}
@@ -929,8 +1034,12 @@ async def api_rig_slice(
     fl_slot = {"name": "flask_slot", "parent_id": root_id, "pos_x": round(float(root_part["pos_x"]) - 28.0, 1), "pos_y": round(float(root_part["pos_y"]) + 16.0, 1)}
     rig_data = {
         "sheet_size": [sw, sh],
+        "rig_mode": "parts",
+        "facing": facing,
         "parts": parts_meta,
         "slots": [wpn_slot, fl_slot],
+        "skinned_mesh": prev_rig.get("skinned_mesh"),
+        "presets": copy.deepcopy(prev_rig.get("presets", [])),
     }
     proj["rig"] = rig_data
     save_project(proj)
@@ -947,6 +1056,197 @@ def api_rig_update(project_id: str, body: RigUpdateBody) -> dict[str, Any]:
     rig = proj.get("rig") or {"sheet_size": [1024, 1024], "parts": [], "slots": []}
     rig["parts"] = body.parts
     rig["slots"] = body.slots
+    if body.rig_mode is not None:
+        rig["rig_mode"] = body.rig_mode
+    if body.facing is not None:
+        rig["facing"] = body.facing
+    if body.skinned_mesh is not None:
+        rig["skinned_mesh"] = body.skinned_mesh
+    proj["rig"] = rig
+    save_project(proj)
+    return {"project": proj, "rig": rig}
+
+
+@app.post("/api/projects/{project_id}/rig/presets")
+def api_rig_save_preset(project_id: str, body: RigPresetSaveBody) -> dict[str, Any]:
+    """Save or overwrite a named rig layout preset snapshot (parts, slots, bones, facing, mode)."""
+    try:
+        proj = get_project(project_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    preset_name = body.name.strip()
+    if not preset_name:
+        raise HTTPException(status_code=400, detail="方案名称不能为空")
+
+    rig = proj.get("rig") or {"sheet_size": [1024, 1024], "parts": [], "slots": [], "presets": []}
+    if body.parts is not None:
+        rig["parts"] = copy.deepcopy(body.parts)
+    if body.slots is not None:
+        rig["slots"] = copy.deepcopy(body.slots)
+    if body.rig_mode is not None:
+        rig["rig_mode"] = body.rig_mode
+    if body.facing is not None:
+        rig["facing"] = body.facing
+    if body.bones is not None and isinstance(rig.get("skinned_mesh"), dict):
+        rig["skinned_mesh"]["bones"] = copy.deepcopy(body.bones)
+
+    presets = rig.setdefault("presets", [])
+    now_iso = datetime.now(timezone.utc).isoformat()
+    sm = rig.get("skinned_mesh") if isinstance(rig.get("skinned_mesh"), dict) else None
+    snapshot = {
+        "rig_mode": rig.get("rig_mode", "parts"),
+        "facing": rig.get("facing", "side_right"),
+        "parts": copy.deepcopy(rig.get("parts", [])),
+        "slots": copy.deepcopy(rig.get("slots", [])),
+        "bones": copy.deepcopy(sm.get("bones", [])) if sm else [],
+    }
+
+    target_entry = next((p for p in presets if body.preset_id and p.get("id") == body.preset_id), None)
+    if target_entry is not None:
+        target_entry["name"] = preset_name
+        target_entry["updated_at"] = now_iso
+        target_entry.update(snapshot)
+    else:
+        target_entry = {
+            "id": f"preset_{uuid.uuid4().hex[:8]}",
+            "name": preset_name,
+            "created_at": now_iso,
+            "updated_at": now_iso,
+            **snapshot,
+        }
+        presets.append(target_entry)
+
+    proj["rig"] = rig
+    save_project(proj)
+    return {"preset": target_entry, "presets": presets, "project": proj}
+
+
+@app.post("/api/projects/{project_id}/rig/presets/{preset_id}/load")
+def api_rig_load_preset(project_id: str, preset_id: str) -> dict[str, Any]:
+    """Restore a saved rig preset onto the active rig configuration without losing image file links."""
+    try:
+        proj = get_project(project_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    rig = proj.get("rig") or {}
+    presets = rig.get("presets") or []
+    entry = next((p for p in presets if p.get("id") == preset_id), None)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"找不到保存方案: {preset_id}")
+
+    rig["rig_mode"] = entry.get("rig_mode") or rig.get("rig_mode", "parts")
+    rig["facing"] = entry.get("facing") or rig.get("facing", "side_right")
+    rig["slots"] = copy.deepcopy(entry.get("slots", []))
+
+    saved_parts = entry.get("parts") or []
+    if saved_parts:
+        live_by_id = {p.get("id"): p for p in (rig.get("parts") or [])}
+        overlay_keys = ("name", "parent_id", "z_index", "pivot_x", "pivot_y", "pos_x", "pos_y", "rest_rot_deg")
+        restored_parts: list[dict[str, Any]] = []
+        for sp in saved_parts:
+            sid = sp.get("id")
+            if sid and sid in live_by_id:
+                merged = copy.deepcopy(live_by_id[sid])
+                for k in overlay_keys:
+                    if k in sp:
+                        merged[k] = copy.deepcopy(sp[k])
+                    elif k == "rest_rot_deg":
+                        merged.pop("rest_rot_deg", None)
+                restored_parts.append(merged)
+            else:
+                restored_parts.append(copy.deepcopy(sp))
+        rig["parts"] = restored_parts
+
+    saved_bones = entry.get("bones") or []
+    sm = rig.get("skinned_mesh")
+    if saved_bones and isinstance(sm, dict) and sm.get("vertices"):
+        rig["skinned_mesh"] = recompute_skinned_mesh_weights(
+            sm,
+            bones=copy.deepcopy(saved_bones),
+            falloff=float(sm.get("weight_falloff", 2.8)),
+            max_influences=3,
+        )
+
+    proj["rig"] = rig
+    save_project(proj)
+    return {"project": proj, "rig": rig, "preset": entry}
+
+
+@app.delete("/api/projects/{project_id}/rig/presets/{preset_id}")
+def api_rig_delete_preset(project_id: str, preset_id: str) -> dict[str, Any]:
+    """Delete a saved rig preset."""
+    try:
+        proj = get_project(project_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    rig = proj.get("rig") or {}
+    presets = rig.get("presets") or []
+    idx = next((i for i, p in enumerate(presets) if p.get("id") == preset_id), -1)
+    if idx < 0:
+        raise HTTPException(status_code=404, detail=f"找不到保存方案: {preset_id}")
+
+    presets.pop(idx)
+    rig["presets"] = presets
+    proj["rig"] = rig
+    save_project(proj)
+    return {"presets": presets, "project": proj}
+
+
+@app.post("/api/projects/{project_id}/rig/parts/{part_id}/mask")
+async def api_update_rig_part_mask(
+    project_id: str,
+    part_id: str,
+    mask: UploadFile = File(...),
+) -> dict[str, Any]:
+    try:
+        proj = get_project(project_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    rig = proj.get("rig") or {}
+    parts = rig.get("parts") or []
+    target = next((p for p in parts if p.get("id") == part_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"找不到部件: {part_id}")
+
+    parts_dir = project_file_path(project_id, "rig/parts")
+    sheet_path = project_file_path(project_id, "rig/parts_sheet.png")
+    try:
+        res = reapply_rig_part_mask(
+            parts_dir=parts_dir,
+            part_meta=target,
+            new_mask_bytes=await mask.read(),
+            sheet_path=sheet_path,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    target.update(res)
+    save_project(proj)
+    return {"part": target, "project": proj}
+
+
+@app.post("/api/projects/{project_id}/rig/recompute-weights")
+def api_rig_recompute_weights(project_id: str, body: RigRecomputeWeightsBody) -> dict[str, Any]:
+    try:
+        proj = get_project(project_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    rig = proj.get("rig") or {}
+    sm = rig.get("skinned_mesh")
+    if not sm or not sm.get("vertices"):
+        raise HTTPException(status_code=400, detail="当前项目尚未生成软蒙皮网格")
+
+    rig["skinned_mesh"] = recompute_skinned_mesh_weights(
+        sm,
+        bones=body.bones,
+        falloff=body.falloff,
+        max_influences=body.max_influences,
+    )
     proj["rig"] = rig
     save_project(proj)
     return {"project": proj, "rig": rig}
@@ -960,8 +1260,8 @@ def api_rig_export(project_id: str, body: RigExportBody) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     rig = proj.get("rig")
-    if not rig or not rig.get("parts"):
-        raise HTTPException(status_code=400, detail="请先上传并切片 2D 骨骼拆件图")
+    if not rig or (not rig.get("parts") and not rig.get("skinned_mesh")):
+        raise HTTPException(status_code=400, detail="请先上传并生成 2D 骨骼拆件或软蒙皮网格")
 
     godot_proj = ""
     if body.direct_write_godot:
@@ -982,6 +1282,8 @@ def api_rig_export(project_id: str, body: RigExportBody) -> dict[str, Any]:
             character_name=safe_char,
             godot_res_dir=body.godot_res_dir,
             godot_project_dir=godot_proj,
+            export_mode=body.export_mode,
+            include_animations=body.include_animations,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

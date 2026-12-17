@@ -23,6 +23,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from fastapi.testclient import TestClient  # noqa: E402
+from app.exporters import generate_godot_skeleton2d_tscn  # noqa: E402
 from app.main import app  # noqa: E402
 
 
@@ -694,6 +695,492 @@ class SpriteFlowPipelineTests(unittest.TestCase):
         self.assertIn("torso", names)
         self.assertIn("head", names)
         self.assertTrue(any(s["name"] == "weapon_slot" for s in rig["slots"]))
+
+    def test_rig_phase1_facing_mask_edit_and_godot_animations(self) -> None:
+        import re
+
+        img = Image.new("RGBA", (300, 420), (0, 255, 0, 255))
+        arr = np.array(img)
+        arr[40:140, 100:200] = [220, 180, 150, 255]   # head
+        arr[140:280, 70:230] = [60, 70, 90, 255]      # torso + arms
+        arr[280:390, 95:140] = [50, 40, 35, 255]      # leg L
+        arr[280:390, 160:205] = [50, 40, 35, 255]     # leg R
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="RGBA").save(buf, format="PNG")
+
+        proj = self.client.post("/api/projects", json={"name": "Phase1Hero"}).json()["project"]
+        pid = proj["id"]
+
+        # 1. Front facing decomposition + source/mask artifact generation
+        resp_front = self.client.post(
+            f"/api/projects/{pid}/rig/slice",
+            files={"image": ("hero.png", buf.getvalue(), "image/png")},
+            data={"mode": "chroma", "split_strategy": "whole_body", "facing": "front", "neck_ratio": "0.30", "hip_ratio": "0.66"},
+        )
+        self.assertEqual(resp_front.status_code, 200, resp_front.text)
+        front_rig = resp_front.json()["rig"]
+        self.assertEqual(front_rig["facing"], "front")
+        front_names = [p["name"] for p in front_rig["parts"]]
+        self.assertIn("arm_l", front_names)
+        self.assertIn("arm_r", front_names)
+        self.assertTrue(all(p.get("source_rel_path") and p.get("mask_rel_path") for p in front_rig["parts"]))
+
+        # 2. Side-left facing decomposition
+        resp_left = self.client.post(
+            f"/api/projects/{pid}/rig/slice",
+            data={"use_existing_image": "true", "mode": "chroma", "split_strategy": "whole_body", "facing": "side_left", "neck_ratio": "0.30", "hip_ratio": "0.66"},
+        )
+        self.assertEqual(resp_left.status_code, 200, resp_left.text)
+        left_rig = resp_left.json()["rig"]
+        self.assertEqual(left_rig["facing"], "side_left")
+        left_names = [p["name"] for p in left_rig["parts"]]
+        self.assertIn("arm_front", left_names)
+        self.assertIn("cape_back", left_names)
+
+        # 3. Per-part mask editing (erase top half of head part)
+        head_part = next(p for p in left_rig["parts"] if p["name"] == "head")
+        mw, mh = head_part["width"], head_part["height"]
+        mask_arr = np.zeros((mh, mw), dtype=np.uint8)
+        mask_arr[mh // 2 :, :] = 255
+        mbuf = io.BytesIO()
+        Image.fromarray(mask_arr, mode="L").save(mbuf, format="PNG")
+
+        mask_resp = self.client.post(
+            f"/api/projects/{pid}/rig/parts/{head_part['id']}/mask",
+            files={"mask": ("head_mask.png", mbuf.getvalue(), "image/png")},
+        )
+        self.assertEqual(mask_resp.status_code, 200, mask_resp.text)
+        head_png = self.client.get(f"/api/projects/{pid}/files/{head_part['rel_path']}")
+        self.assertEqual(head_png.status_code, 200)
+        head_rgba = np.array(Image.open(io.BytesIO(head_png.content)).convert("RGBA"))
+        self.assertEqual(int(np.max(head_rgba[: mh // 2, :, 3])), 0)
+        self.assertEqual(int(head_rgba[mh - 10, mw // 2, 3]), 255)
+
+        # 4. Godot export with foot-bottom normalization, Bone2D length/angle, and AnimationLibrary
+        godot_dir = TEST_DATA_DIR / "MockGodotPhase1"
+        godot_dir.mkdir(parents=True, exist_ok=True)
+        exp_resp = self.client.post(
+            f"/api/projects/{pid}/rig/export",
+            json={
+                "godot_res_dir": "res://assets/rigs",
+                "direct_write_godot": True,
+                "godot_project_dir": str(godot_dir),
+                "export_mode": "parts",
+                "include_animations": True,
+            },
+        )
+        self.assertEqual(exp_resp.status_code, 200, exp_resp.text)
+        tscn_path = godot_dir / "assets" / "rigs" / "Phase1Hero_rig.tscn"
+        self.assertTrue(tscn_path.exists())
+        tscn = tscn_path.read_text(encoding="utf-8")
+
+        m_steps = re.search(r"load_steps=(\d+)", tscn)
+        self.assertIsNotNone(m_steps)
+        expected_steps = tscn.count("[ext_resource ") + tscn.count("[sub_resource ") + 1
+        self.assertEqual(int(m_steps.group(1)), expected_steps)
+
+        m_torso_pos = re.search(r'\[node name="Bone_torso" type="Bone2D" parent="Skeleton2D"\]\nposition = Vector2\(([^,]+), ([^)]+)\)', tscn)
+        self.assertIsNotNone(m_torso_pos)
+        self.assertLess(abs(float(m_torso_pos.group(1))), 40.0)
+        self.assertLess(float(m_torso_pos.group(2)), 0.0)
+
+        self.assertIn("auto_calculate_length_and_angle = false", tscn)
+        self.assertIn("length = ", tscn)
+        self.assertIn("bone_angle = ", tscn)
+        self.assertIn('id="Animation_RESET"', tscn)
+        self.assertIn('id="Animation_idle"', tscn)
+        self.assertIn('id="Animation_walk"', tscn)
+        self.assertIn('id="Animation_attack"', tscn)
+        self.assertIn('type="AnimationLibrary"', tscn)
+
+    def test_rig_phase2_skinned_mesh_geodesic_weights_and_polygon2d_export(self) -> None:
+        import re
+
+        # Build two-legged silhouette with a clear empty gap (x=135..165, y=260..390) between legs
+        img = Image.new("RGBA", (300, 420), (0, 255, 0, 255))
+        arr = np.array(img)
+        arr[40:130, 105:195] = [220, 180, 150, 255]   # head
+        arr[130:260, 80:220] = [70, 80, 110, 255]     # torso + arms
+        arr[260:390, 95:135] = [55, 45, 40, 255]      # left leg
+        arr[260:390, 165:205] = [55, 45, 40, 255]     # right leg
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="RGBA").save(buf, format="PNG")
+
+        proj = self.client.post("/api/projects", json={"name": "MeshHero"}).json()["project"]
+        pid = proj["id"]
+
+        resp = self.client.post(
+            f"/api/projects/{pid}/rig/slice",
+            files={"image": ("mesh_hero.png", buf.getvalue(), "image/png")},
+            data={
+                "mode": "chroma",
+                "split_strategy": "skinned_mesh",
+                "facing": "side_right",
+                "neck_ratio": "0.30",
+                "hip_ratio": "0.64",
+                "mesh_density": "16",
+            },
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        rig = resp.json()["rig"]
+        self.assertEqual(rig["rig_mode"], "skinned_mesh")
+        sm = rig["skinned_mesh"]
+        verts = sm["vertices"]
+        tris = sm["triangles"]
+        bones = sm["bones"]
+        bx0, by0, _, _ = sm["sheet_bbox"]
+
+        self.assertGreater(len(verts), 16)
+        self.assertGreater(sm["boundary_count"], 12)
+        self.assertEqual(sm["internal_vertex_count"], len(verts) - sm["boundary_count"])
+        self.assertGreater(len(tris), 10)
+
+        # Ensure no triangle bridges across the empty gap between legs
+        for a, b, c in tris:
+            self.assertEqual(len({a, b, c}), 3)
+            cx = (verts[a][0] + verts[b][0] + verts[c][0]) / 3.0 + bx0
+            cy = (verts[a][1] + verts[b][1] + verts[c][1]) / 3.0 + by0
+            in_leg_gap = (142.0 <= cx <= 158.0) and (290.0 <= cy <= 380.0)
+            self.assertFalse(in_leg_gap, f"Unexpected triangle centroid inside leg gap at ({cx}, {cy})")
+
+        # Verify normalized vertex weights (sum == 1.0) and geodesic isolation between legs
+        for v_idx in range(len(verts)):
+            w_sum = sum(b["weights"][v_idx] for b in bones)
+            self.assertAlmostEqual(w_sum, 1.0, places=2)
+
+        leg_l_bones = [b for b in bones if "leg_l" in b["name"]]
+        leg_r_bones = [b for b in bones if "leg_r" in b["name"]]
+        self.assertTrue(leg_l_bones and leg_r_bones)
+        left_leg_verts = [
+            v_idx for v_idx, (vx, vy) in enumerate(verts)
+            if (vx + bx0) < 130.0 and (vy + by0) > 315.0
+        ]
+        self.assertTrue(left_leg_verts)
+        for v_idx in left_leg_verts:
+            wl = sum(b["weights"][v_idx] for b in leg_l_bones)
+            wr = sum(b["weights"][v_idx] for b in leg_r_bones)
+            self.assertGreater(wl, wr)
+
+        # Test reuse of existing image + weight recomputation endpoint
+        reuse_resp = self.client.post(
+            f"/api/projects/{pid}/rig/slice",
+            data={"use_existing_image": "true", "mode": "chroma", "split_strategy": "skinned_mesh", "mesh_density": "14"},
+        )
+        self.assertEqual(reuse_resp.status_code, 200, reuse_resp.text)
+
+        edited_bones = reuse_resp.json()["rig"]["skinned_mesh"]["bones"]
+        edited_bones[2]["tip_y"] += 12.0
+        recomp = self.client.post(
+            f"/api/projects/{pid}/rig/recompute-weights",
+            json={"bones": edited_bones, "falloff": 2.6, "max_influences": 3},
+        )
+        self.assertEqual(recomp.status_code, 200, recomp.text)
+
+        # Export Polygon2D + Skeleton2D .tscn
+        godot_dir = TEST_DATA_DIR / "MockGodotPhase2"
+        godot_dir.mkdir(parents=True, exist_ok=True)
+        exp = self.client.post(
+            f"/api/projects/{pid}/rig/export",
+            json={
+                "godot_res_dir": "res://assets/rigs",
+                "direct_write_godot": True,
+                "godot_project_dir": str(godot_dir),
+                "export_mode": "skinned_mesh",
+                "include_animations": True,
+            },
+        )
+        self.assertEqual(exp.status_code, 200, exp.text)
+        meta = exp.json()["metadata"]
+        self.assertEqual(meta["export_mode"], "skinned_mesh")
+        tscn_path = godot_dir / "assets" / "rigs" / "MeshHero_rig.tscn"
+        self.assertTrue(tscn_path.exists())
+        self.assertTrue((godot_dir / "assets" / "rigs" / "parts" / "character_matte.png").exists())
+
+        tscn = tscn_path.read_text(encoding="utf-8")
+        m_steps = re.search(r"load_steps=(\d+)", tscn)
+        self.assertIsNotNone(m_steps)
+        expected_steps = tscn.count("[ext_resource ") + tscn.count("[sub_resource ") + 1
+        self.assertEqual(int(m_steps.group(1)), expected_steps)
+
+        self.assertIn('type="Polygon2D"', tscn)
+        self.assertIn('skeleton = NodePath("../Skeleton2D")', tscn)
+        self.assertIn("internal_vertex_count = ", tscn)
+        self.assertIn("polygons = [PackedInt32Array(", tscn)
+        self.assertIn('bones = ["Bone_pelvis", PackedFloat32Array(', tscn)
+        self.assertNotIn('bones = ["Skeleton2D/', tscn)
+        self.assertIn('path = NodePath("Skeleton2D/Bone_pelvis', tscn)
+        self.assertIn('type="Skeleton2D"', tscn)
+        self.assertIn('type="Bone2D"', tscn)
+        self.assertIn('type="AnimationLibrary"', tscn)
+
+    def test_rig_parts_prompt_presets_and_connected_isolation(self) -> None:
+        # 1. Tab 6 parts_sheet prompt with match_ref + use_reference + include_weapon
+        p_resp = self.client.post(
+            "/api/prompts/character",
+            json={
+                "character_desc": "witch hunter",
+                "art_style": "match_ref",
+                "camera_view": "side_right",
+                "backdrop_key": "green",
+                "mode": "parts_sheet",
+                "rig_preset": "standard_8",
+                "use_reference": True,
+                "include_weapon": True,
+            },
+        )
+        self.assertEqual(p_resp.status_code, 200, p_resp.text)
+        prompt = p_resp.json()["banana_prompt"]
+        self.assertIn("attached reference image", prompt)
+        self.assertIn("unobstructed torso", prompt)
+        self.assertIn("rounded closed joint caps", prompt)
+        self.assertIn("weapon", prompt)
+        self.assertIn("modular body-parts", prompt)
+
+        # 2. Connected-component isolation: two diagonally adjacent parts whose bounding boxes overlap
+        img = Image.new("RGBA", (220, 220), (0, 255, 0, 255))
+        arr = np.array(img)
+        # Part A (top-left L-shape reaching x=110, y=110)
+        arr[20:55, 20:115] = [220, 80, 80, 255]
+        arr[20:115, 20:55] = [220, 80, 80, 255]
+        # Part B (bottom-right box at x=75..185, y=75..185 -> overlaps Part A bbox [20..115, 20..115]!)
+        arr[75:185, 75:185] = [80, 120, 230, 255]
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="RGBA").save(buf, format="PNG")
+
+        proj = self.client.post("/api/projects", json={"name": "IsolatedParts"}).json()["project"]
+        pid = proj["id"]
+        s_resp = self.client.post(
+            f"/api/projects/{pid}/rig/slice",
+            files={"image": ("sheet.png", buf.getvalue(), "image/png")},
+            data={"mode": "chroma", "split_strategy": "connected", "min_area": "200", "padding": "4"},
+        )
+        self.assertEqual(s_resp.status_code, 200, s_resp.text)
+        parts = s_resp.json()["rig"]["parts"]
+        self.assertEqual(len(parts), 2)
+
+        # Fetch Part 0 PNG and ensure no blue pixels from Part B leaked into Part 0's bottom-right corner
+        p0_bytes = self.client.get(f"/api/projects/{pid}/files/{parts[0]['rel_path']}").content
+        p0_rgba = np.array(Image.open(io.BytesIO(p0_bytes)).convert("RGBA"))
+        # The bottom-right corner of Part 0's bounding box overlaps Part B in sheet coords, so its alpha must be 0!
+        self.assertEqual(int(p0_rgba[-6, -6, 3]), 0)
+
+    def test_rig_presets_save_load_preserve_and_walk_symmetry(self) -> None:
+        import re
+
+        # Build simple two-leg parts sheet (torso + leg_l_upper + leg_l_lower + leg_r_upper + leg_r_lower)
+        img = Image.new("RGBA", (320, 320), (0, 255, 0, 255))
+        arr = np.array(img)
+        arr[20:110, 30:110] = [200, 120, 80, 255]    # block 0 (torso)
+        arr[20:110, 140:190] = [80, 180, 120, 255]   # block 1 (leg_l_upper)
+        arr[20:110, 220:270] = [80, 120, 200, 255]   # block 2 (leg_r_upper)
+        arr[140:250, 40:90] = [180, 180, 80, 255]    # block 3 (leg_l_lower)
+        arr[140:250, 140:190] = [180, 80, 180, 255]  # block 4 (leg_r_lower)
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="RGBA").save(buf, format="PNG")
+
+        proj = self.client.post("/api/projects", json={"name": "PresetWalkHero"}).json()["project"]
+        pid = proj["id"]
+
+        s_resp = self.client.post(
+            f"/api/projects/{pid}/rig/slice",
+            files={"image": ("parts.png", buf.getvalue(), "image/png")},
+            data={"mode": "chroma", "split_strategy": "connected", "facing": "side_right", "min_area": "200", "padding": "4"},
+        )
+        self.assertEqual(s_resp.status_code, 200, s_resp.text)
+        parts = s_resp.json()["rig"]["parts"]
+        self.assertEqual(len(parts), 5)
+
+        role_names = ["torso", "leg_l_upper", "leg_r_upper", "leg_l_lower", "leg_r_lower"]
+        for pt, nm in zip(parts, role_names):
+            pt["name"] = nm
+            pt["parent_id"] = "" if nm == "torso" else parts[0]["id"]
+        parts[3]["parent_id"] = parts[1]["id"]
+        parts[4]["parent_id"] = parts[2]["id"]
+        parts[0]["pos_x"], parts[0]["pos_y"] = 160.0, 120.0
+        parts[1]["pos_x"], parts[1]["pos_y"], parts[1]["rest_rot_deg"] = 140.0, 165.0, -9.0
+        parts[2]["pos_x"], parts[2]["pos_y"] = 180.0, 165.0
+        parts[3]["pos_x"], parts[3]["pos_y"], parts[3]["rest_rot_deg"] = 140.0, 225.0, -6.0
+        parts[4]["pos_x"], parts[4]["pos_y"] = 180.0, 225.0
+
+        # 1. Save named preset
+        save_p = self.client.post(
+            f"/api/projects/{pid}/rig/presets",
+            json={
+                "name": "Initial Balanced Rig",
+                "rig_mode": "parts",
+                "facing": "side_right",
+                "parts": parts,
+                "slots": [],
+            },
+        )
+        self.assertEqual(save_p.status_code, 200, save_p.text)
+        preset_id = save_p.json()["preset"]["id"]
+        self.assertEqual(len(save_p.json()["presets"]), 1)
+
+        # 2. Mutate active rig (simulate accidental reset) then load preset to restore exact state
+        mutated = [dict(pt) for pt in parts]
+        mutated[1]["pos_x"] = 999.0
+        mutated[1]["rest_rot_deg"] = 45.0
+        mutated[1]["name"] = "wrong_name"
+        self.client.post(
+            f"/api/projects/{pid}/rig/update",
+            json={"parts": mutated, "slots": [], "rig_mode": "parts", "facing": "side_right"},
+        )
+
+        loaded = self.client.post(f"/api/projects/{pid}/rig/presets/{preset_id}/load")
+        self.assertEqual(loaded.status_code, 200, loaded.text)
+        restored_parts = loaded.json()["rig"]["parts"]
+        self.assertEqual(restored_parts[1]["name"], "leg_l_upper")
+        self.assertEqual(restored_parts[1]["pos_x"], 140.0)
+        self.assertEqual(restored_parts[1]["rest_rot_deg"], -9.0)
+        self.assertEqual(restored_parts[3]["rest_rot_deg"], -6.0)
+
+        # 3. Re-slicing preserves existing saved presets
+        reslice = self.client.post(
+            f"/api/projects/{pid}/rig/slice",
+            data={"use_existing_image": "true", "mode": "chroma", "split_strategy": "connected", "min_area": "200", "padding": "4"},
+        )
+        self.assertEqual(reslice.status_code, 200, reslice.text)
+        self.assertEqual(len(reslice.json()["rig"]["presets"]), 1)
+        self.assertEqual(reslice.json()["rig"]["presets"][0]["id"], preset_id)
+
+        # Reload preset back before exporting
+        self.client.post(f"/api/projects/{pid}/rig/presets/{preset_id}/load")
+
+        # 4. Export .tscn and verify rest_rot_deg + symmetric walk tracks + upward passing root bounce
+        godot_dir = TEST_DATA_DIR / "MockGodotPresetsWalk"
+        godot_dir.mkdir(parents=True, exist_ok=True)
+        exp = self.client.post(
+            f"/api/projects/{pid}/rig/export",
+            json={
+                "godot_res_dir": "res://assets/rigs",
+                "direct_write_godot": True,
+                "godot_project_dir": str(godot_dir),
+                "export_mode": "parts",
+                "include_animations": True,
+            },
+        )
+        self.assertEqual(exp.status_code, 200, exp.text)
+        tscn = (godot_dir / "assets" / "rigs" / "PresetWalkHero_rig.tscn").read_text(encoding="utf-8")
+
+        # Sprite_leg_l_upper gets rest rotation (-9 deg = -0.1571 rad), while Bone_leg_l_upper keeps identity rest transform
+        self.assertIn('[node name="Sprite_leg_l_upper" type="Sprite2D" parent="Skeleton2D/Bone_torso/Bone_leg_l_upper"]\nrotation = -0.1571', tscn)
+        self.assertIn('[node name="Sprite_leg_l_lower" type="Sprite2D" parent="Skeleton2D/Bone_torso/Bone_leg_l_upper/Bone_leg_l_lower"]\nrotation = -0.1047', tscn)
+        self.assertIn('rest = Transform2D(1, 0, 0, 1, ', tscn)
+
+        # Verify symmetric walk keyframes and root bounce direction (more negative Y at t=0.0 than at t=0.2)
+        walk_section = tscn.split('id="Animation_walk"')[1].split('id="Animation_attack"')[0]
+        m_root_vals = re.search(r'Bone_torso:position"[\s\S]*?"values": \[([^\]]+)\]', walk_section)
+        self.assertIsNotNone(m_root_vals)
+        vec_ys = [float(m.group(1)) for m in re.finditer(r"Vector2\([^,]+,\s*([^)]+)\)", m_root_vals.group(1))]
+        self.assertEqual(len(vec_ys), 5)
+        self.assertLess(vec_ys[0], vec_ys[1])  # t=0.0 passing is higher (smaller/more negative Y) than t=0.2 stride!
+
+        m_ll_low = re.search(r'Bone_leg_l_lower:rotation"[\s\S]*?"values": \[([^\]]+)\]', walk_section)
+        m_lr_low = re.search(r'Bone_leg_r_lower:rotation"[\s\S]*?"values": \[([^\]]+)\]', walk_section)
+        self.assertIsNotNone(m_ll_low)
+        self.assertIsNotNone(m_lr_low)
+        ll_vals = [float(x.strip()) for x in m_ll_low.group(1).split(",")]
+        lr_vals = [float(x.strip()) for x in m_lr_low.group(1).split(",")]
+        # Half-cycle symmetry: leg_l[2] == leg_r[0], leg_l[3] == leg_r[1], leg_l[0] == leg_r[2], leg_l[1] == leg_r[3]
+        self.assertAlmostEqual(ll_vals[2], lr_vals[0], places=3)
+        self.assertAlmostEqual(ll_vals[3], lr_vals[1], places=3)
+        self.assertAlmostEqual(ll_vals[0], lr_vals[2], places=3)
+        self.assertAlmostEqual(ll_vals[1], lr_vals[3], places=3)
+
+        # 5. Delete preset cleanly
+        del_resp = self.client.delete(f"/api/projects/{pid}/rig/presets/{preset_id}")
+        self.assertEqual(del_resp.status_code, 200, del_resp.text)
+        self.assertEqual(len(del_resp.json()["presets"]), 0)
+
+    def test_rig_attack_overhead_slash_and_grounded_lunge(self) -> None:
+        import re
+
+        base_parts = [
+            {"id": "p0", "name": "torso", "file": "p0.png", "width": 100, "height": 180, "pos_x": 300, "pos_y": 250, "pivot_x": 50, "pivot_y": 90, "parent_id": "", "z_index": 2},
+            {"id": "p1", "name": "head", "file": "p1.png", "width": 90, "height": 90, "pos_x": 300, "pos_y": 140, "pivot_x": 45, "pivot_y": 75, "parent_id": "p0", "z_index": 4},
+            {"id": "p2", "name": "cape_back", "file": "p2.png", "width": 120, "height": 190, "pos_x": 270, "pos_y": 190, "pivot_x": 90, "pivot_y": 25, "parent_id": "p0", "z_index": 0},
+            {"id": "p3", "name": "arm_front_upper", "file": "p3.png", "width": 48, "height": 85, "pos_x": 280, "pos_y": 190, "pivot_x": 24, "pivot_y": 16, "parent_id": "p0", "z_index": 5},
+            {"id": "p4", "name": "arm_front_lower", "file": "p4.png", "width": 46, "height": 80, "pos_x": 280, "pos_y": 255, "pivot_x": 23, "pivot_y": 14, "parent_id": "p3", "z_index": 6},
+            {"id": "p5", "name": "arm_back_upper", "file": "p5.png", "width": 48, "height": 85, "pos_x": 325, "pos_y": 190, "pivot_x": 24, "pivot_y": 16, "parent_id": "p0", "z_index": 1},
+            {"id": "p6", "name": "arm_back_lower", "file": "p6.png", "width": 46, "height": 80, "pos_x": 325, "pos_y": 255, "pivot_x": 23, "pivot_y": 14, "parent_id": "p5", "z_index": 1},
+            {"id": "p7", "name": "leg_l_upper", "file": "p7.png", "width": 52, "height": 95, "pos_x": 280, "pos_y": 325, "pivot_x": 26, "pivot_y": 16, "parent_id": "p0", "z_index": 1},
+            {"id": "p8", "name": "leg_l_lower", "file": "p8.png", "width": 52, "height": 100, "pos_x": 280, "pos_y": 405, "pivot_x": 26, "pivot_y": 16, "parent_id": "p7", "z_index": 1},
+            {"id": "p9", "name": "leg_r_upper", "file": "p9.png", "width": 52, "height": 95, "pos_x": 320, "pos_y": 325, "pivot_x": 26, "pivot_y": 16, "parent_id": "p0", "z_index": 3},
+            {"id": "p10", "name": "leg_r_lower", "file": "p10.png", "width": 52, "height": 100, "pos_x": 320, "pos_y": 405, "pivot_x": 26, "pivot_y": 16, "parent_id": "p9", "z_index": 3},
+        ]
+
+        for facing in ("side_right", "side_left"):
+            dir_s = -1.0 if facing == "side_left" else 1.0
+            tscn = generate_godot_skeleton2d_tscn("SlashHero", base_parts, [], facing=facing, include_animations=True)
+            walk_section = tscn.split('id="Animation_walk"')[1].split('id="Animation_attack"')[0]
+            atk_section = tscn.split('id="Animation_attack"')[1].split('id="AnimationLibrary_main"')[0]
+            self.assertIn("length = 0.64", atk_section)
+
+            # All 4 leg bones and off-hand forearm must participate in the lunge
+            for bone_path in (
+                "Bone_torso/Bone_leg_l_upper:rotation",
+                "Bone_torso/Bone_leg_l_upper/Bone_leg_l_lower:rotation",
+                "Bone_torso/Bone_leg_r_upper:rotation",
+                "Bone_torso/Bone_leg_r_upper/Bone_leg_r_lower:rotation",
+                "Bone_torso/Bone_arm_back_upper/Bone_arm_back_lower:rotation",
+            ):
+                self.assertIn(bone_path, atk_section, f"Missing {bone_path} for {facing}")
+
+            # Walk elbow flex must show dynamic bending across the stride
+            m_walk_elbow = re.search(r'Bone_arm_front_lower:rotation"[\s\S]*?"values": \[([^\]]+)\]', walk_section)
+            self.assertIsNotNone(m_walk_elbow)
+            w_elb = [abs(float(x.strip())) for x in m_walk_elbow.group(1).split(",")]
+            self.assertGreaterEqual(max(w_elb) - min(w_elb), 0.5)
+
+            # Root drops down (larger / less negative Y) into grounded lunge at strike index 4
+            m_root_pos = re.search(r'Bone_torso:position"[\s\S]*?"values": \[([^\]]+)\]', atk_section)
+            self.assertIsNotNone(m_root_pos)
+            vec_ys = [float(m.group(1)) for m in re.finditer(r"Vector2\([^,]+,\s*([^)]+)\)", m_root_pos.group(1))]
+            self.assertEqual(len(vec_ys), 7)
+            self.assertGreater(vec_ys[4], vec_ys[0])  # drops downward instead of floating up!
+
+            # Sword shoulder lifts overhead at windup (index 2) and cleaves forward-downward through index 3 -> 4
+            m_arm = re.search(r'Bone_arm_front_upper:rotation"[\s\S]*?"values": \[([^\]]+)\]', atk_section)
+            self.assertIsNotNone(m_arm)
+            arm_vals = [float(x.strip()) for x in m_arm.group(1).split(",")]
+            self.assertEqual(len(arm_vals), 7)
+            if dir_s > 0:
+                self.assertLess(arm_vals[2], -2.5)
+                self.assertGreater(arm_vals[3], arm_vals[2])
+                self.assertGreater(arm_vals[4], arm_vals[3])
+                self.assertLess(arm_vals[4], 0.0)
+            else:
+                self.assertGreater(arm_vals[2], 2.5)
+                self.assertLess(arm_vals[3], arm_vals[2])
+                self.assertLess(arm_vals[4], arm_vals[3])
+                self.assertGreater(arm_vals[4], 0.0)
+
+            # Sword elbow must overlap: tight fold on lift/windup -> lag bend -> snap straight on hit -> recoil
+            m_fl = re.search(r'Bone_arm_front_lower:rotation"[\s\S]*?"values": \[([^\]]+)\]', atk_section)
+            self.assertIsNotNone(m_fl)
+            fl_vals = [float(x.strip()) for x in m_fl.group(1).split(",")]
+            self.assertEqual(len(fl_vals), 7)
+            self.assertGreaterEqual(abs(fl_vals[1]), 1.0)
+            self.assertGreaterEqual(abs(fl_vals[2]), 1.0)
+            self.assertGreaterEqual(abs(fl_vals[3]), 0.7)
+            self.assertLessEqual(abs(fl_vals[4]), 0.1)
+            self.assertGreaterEqual(abs(fl_vals[5]), 0.45)
+
+            # Off-hand elbow guards bent during windup and opens on counter-swing strike
+            m_bl = re.search(r'Bone_arm_back_lower:rotation"[\s\S]*?"values": \[([^\]]+)\]', atk_section)
+            self.assertIsNotNone(m_bl)
+            bl_vals = [float(x.strip()) for x in m_bl.group(1).split(",")]
+            self.assertEqual(len(bl_vals), 7)
+            self.assertGreaterEqual(abs(bl_vals[2]), 0.9)
+            self.assertLessEqual(abs(bl_vals[4]), 0.3)
+
+            # Verify facing-aware lead leg swaps properly between side_right (leg_r) and side_left (leg_l)
+            lead_leg = "Bone_leg_l_upper" if facing == "side_left" else "Bone_leg_r_upper"
+            m_lead = re.search(rf'{lead_leg}:rotation"[\s\S]*?"values": \[([^\]]+)\]', atk_section)
+            self.assertIsNotNone(m_lead)
+            lead_vals = [float(x.strip()) for x in m_lead.group(1).split(",")]
+            self.assertAlmostEqual(lead_vals[4], -0.56 * dir_s, places=3)
 
 
 if __name__ == "__main__":

@@ -162,30 +162,100 @@ def build_character_image_prompt(
     backdrop_key: str = "green",
     mode: str = "base_idle",
     pose_desc: str = "",
+    rig_preset: str = "standard_8",
+    use_reference: bool = False,
+    include_weapon: bool = False,
 ) -> dict[str, Any]:
     """Generate copy-ready Google Flow Banana 3 prompts for 2D game character sprites."""
-    style_cfg = ART_STYLE_PRESETS.get(art_style, ART_STYLE_PRESETS["anime_cel"])
+    if art_style == "match_ref":
+        style_en = "strictly preserve the exact art style, line weight, shading, brush texture, and color palette of the attached reference image"
+    else:
+        style_en = ART_STYLE_PRESETS.get(art_style, ART_STYLE_PRESETS["anime_cel"])["en"]
     view_cfg = CAMERA_VIEW_PRESETS.get(camera_view, CAMERA_VIEW_PRESETS["side_right"])
     backdrop_desc = BACKDROP_PRESETS.get(backdrop_key, BACKDROP_PRESETS["green"])["prompt_desc"]
     char_text = character_desc.strip() or "a stylized fantasy adventurer knight with light armor and cape"
 
     if mode == "parts_sheet":
+        if rig_preset == "simple_6":
+            if camera_view == "front_facing":
+                parts_list = (
+                    "Row 1: (1) head with intact neck and collar base, "
+                    "(2) complete unobstructed front torso without arms overlapping chest, "
+                    "(3) complete left arm with hand, (4) complete right arm with hand; "
+                    "Row 2: (5) left leg with boot, (6) right leg with boot"
+                )
+            else:
+                parts_list = (
+                    "Row 1: (1) head with hat/hair and intact collar base, "
+                    "(2) complete unobstructed torso with chest straps and belt fully visible (no arms covering torso), "
+                    "(3) detached back cape/cloak, (4) near-side whole arm with hand; "
+                    "Row 2: (5) far-side whole arm with hand, (6) near-side leg with boot, (7) far-side leg with boot"
+                )
+        elif rig_preset == "detailed_10":
+            if camera_view == "front_facing":
+                parts_list = (
+                    "Row 1: (1) head with intact neck/collar base, (2) complete unobstructed torso without arms covering chest, "
+                    "(3) left upper arm, (4) left forearm with hand, (5) right upper arm, (6) right forearm with hand; "
+                    "Row 2: (7) left thigh, (8) left shin/boot, (9) right thigh, (10) right shin/boot, (11) optional detached back cape"
+                )
+            else:
+                parts_list = (
+                    "Row 1: (1) head with hat/hair and intact collar base, "
+                    "(2) complete unobstructed torso with chest, straps, and belt fully visible (no arms covering chest/waist), "
+                    "(3) detached back cape/cloak, (4) near-side upper arm, (5) near-side forearm with hand; "
+                    "Row 2: (6) far-side upper arm, (7) far-side forearm with hand, "
+                    "(8) near-side thigh, (9) near-side shin/boot, (10) far-side thigh, (11) far-side shin/boot"
+                )
+        else:  # standard_8 (default)
+            if camera_view == "front_facing":
+                parts_list = (
+                    "Row 1: (1) head with intact neck/collar base, "
+                    "(2) complete unobstructed front torso without arms overlapping chest, "
+                    "(3) left upper arm, (4) left forearm with hand, (5) right upper arm, (6) right forearm with hand; "
+                    "Row 2: (7) left leg with boot, (8) right leg with boot, (9) optional detached back cape"
+                )
+            else:
+                parts_list = (
+                    "Row 1: (1) head with hat/hair and intact collar base, "
+                    "(2) complete unobstructed torso with chest, straps, and belt fully visible (strictly NO arms covering chest or waist), "
+                    "(3) detached back cape/cloak, (4) near-side upper arm, (5) near-side forearm with hand; "
+                    "Row 2: (6) far-side upper arm, (7) far-side forearm with hand, "
+                    "(8) near-side leg with boot, (9) far-side leg with boot"
+                )
+
+        if include_weapon:
+            parts_list += ", and a detached handheld weapon placed separately with wide margin"
+
+        if use_reference:
+            desc_clause = f" ({character_desc.strip()})" if character_desc.strip() else ""
+            lead = (
+                f"Keep the exact same character design, proportions, face, hat, outfit, colors, shading, and ink outlines from the attached reference image{desc_clause}. "
+                f"Deconstruct and disassemble this exact character into a 2D skeletal animation modular body-parts sprite sheet, Don't Starve / Spine 2D paper-cutout modular rig layout. "
+            )
+        else:
+            lead = (
+                f"2D skeletal animation modular body-parts sprite sheet of {char_text}, Don't Starve / Spine 2D paper-cutout modular rig layout. "
+            )
+
         banana_prompt = (
-            f"2D skeletal animation modular body-parts sprite sheet of {char_text}, Don't Starve paper-cutout modular rig layout. "
-            f"{style_cfg['en']}, {view_cfg['en']}. "
-            f"Disassemble into cleanly separated modular parts arranged neatly in a grid with generous empty gaps: "
-            f"head, torso with apron, left upper/lower arm, right upper/lower arm, left leg, right leg, and detached handheld weapon/flask. "
-            f"Strictly zero overlapping between parts, closed crisp ink outlines around every single piece, placed on a {backdrop_desc}. "
-            f"Flat even studio lighting, strictly no text labels, no arrows, no grid lines, no cast shadows."
+            f"{lead}"
+            f"{style_en}, {view_cfg['en']}. "
+            f"Arrange each isolated piece neatly in two horizontal rows with wide empty background margins between every part: "
+            f"{parts_list}. "
+            f"Strictly identical pixel scale across all pieces so they reassemble into the original character cleanly. "
+            f"Strictly zero overlapping or touching between any parts; paint rounded closed joint caps at neck base, shoulders, elbows, wrists, and hips so rotating joints never expose flat cut lines; "
+            f"crisp closed dark outlines around every single piece, placed on a {backdrop_desc}. "
+            f"Flat even studio lighting, strictly NO text, NO numbers, NO labels, NO arrows, NO grid lines, NO boxes, NO cast shadows."
         )
         tips = [
-            "在 Google Flow 中选择「Image / Banana 3」，可同时附带基准立绘以保证拆件画风一致。",
-            "生成的拆件图可直接上传到步骤 6「2D 拆件骨骼绑定」，自动连通域切片并导出 Godot 4 Skeleton2D `.tscn`。",
+            "在 Google Flow / Gemini 中上传你的角色基准立绘作为参考图，再粘贴上方提示词即可直接生成互不遮挡的拆件平铺图。",
+            "提示词已要求无手臂遮挡的完整躯干、相同像素比例、两排大间距排布及圆弧关节包边（Joint Cap），挥手时不再带动胸口衣摆。",
+            "拿到图后回到第 6 页签，点「已拿到拆件图 → 切到平铺切片」（AI+纯色切片 + 仅平铺图连通域切片），切片后点「自动拼装站姿」即可。",
         ]
     elif mode == "icon_or_prop":
         banana_prompt = (
             f"Single isolated 2D game asset / UI icon of {char_text}. "
-            f"{style_cfg['en']}. "
+            f"{style_en}. "
             f"Centered neatly in the frame with generous empty margin around all edges, crisp closed dark outlines suitable for clean cutout. "
             f"Placed on a {backdrop_desc}, flat even lighting, strictly no floor shadow, no background scenery, no text, no letters, no watermark."
         )
@@ -196,7 +266,7 @@ def build_character_image_prompt(
     elif mode == "scene_concept":
         banana_prompt = (
             f"16:9 widescreen 40-degree top-down 2.5D gameplay scene concept art featuring {char_text}. "
-            f"{style_cfg['en']}. "
+            f"{style_en}. "
             f"Atmospheric moody enchanted forest or cozy dark-fairytale tavern workshop environment, glowing amber and frost-cyan brew puddles, dramatic warm lantern rim lighting, high combat readability, "
             f"strictly NO text, NO letters, NO UI words, NO watermark."
         )
@@ -209,7 +279,7 @@ def build_character_image_prompt(
         banana_prompt = (
             f"Keep the exact same character design, proportions, face, outfit, weapon, line art, and colors from the reference image. "
             f"Redraw the character in a new pose: {pose_text}. "
-            f"Maintain {view_cfg['en']}, {style_cfg['en']}. "
+            f"Maintain {view_cfg['en']}, {style_en}. "
             f"Entire full body from head to shoes completely visible inside the frame with generous empty margin above and around, "
             f"placed against a {backdrop_desc}, flat even lighting, strictly no floor shadow, no ground plane, no aura, no particles, no text."
         )
@@ -221,7 +291,7 @@ def build_character_image_prompt(
     else:
         banana_prompt = (
             f"Single 2D game character sprite concept art of {char_text}. "
-            f"{style_cfg['en']}, {view_cfg['en']}, balanced standing idle combat-ready pose. "
+            f"{style_en}, {view_cfg['en']}, balanced standing idle combat-ready pose. "
             f"Entire full body visible from head to feet with generous empty margin above the head and around the body, never cropped. "
             f"Crisp closed silhouette edges suitable for chroma-key cutout, placed on a {backdrop_desc}. "
             f"Flat even studio lighting, strictly no ground shadow, no floor reflection, no glowing aura, no particles, no text or UI."

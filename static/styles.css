@@ -290,6 +290,48 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   cursor: grab;
   background: #18202c;
 }
+.rig-prompt-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.rig-anim-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.rig-mini-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.rig-mode-badge {
+  font-size: 11px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--accent);
+}
+.rig-preset-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 8px 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin-bottom: 8px;
+}
 .rig-parts-list {
   max-height: 360px;
   overflow-y: auto;
@@ -303,14 +345,41 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   border-radius: 8px;
   padding: 8px 10px;
   display: grid;
-  grid-template-columns: 44px 1fr 1fr 64px;
+  grid-template-columns: 44px minmax(78px, 1fr) minmax(84px, 1fr) 48px 58px auto;
   gap: 8px;
   align-items: center;
 }
-.rig-part-row.active { border-color: var(--accent); }
+.rig-bone-row {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 8px;
+  align-items: center;
+}
+.rig-part-row.active,
+.rig-bone-row.active {
+  border-color: var(--accent);
+  background: rgba(76, 194, 255, 0.08);
+}
 .rig-part-thumb {
   width: 44px; height: 44px; object-fit: contain;
   border-radius: 5px; border: 1px solid var(--border);
+}
+.rig-mask-card {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  background: #121722;
+}
+#rigPartMaskCanvas {
+  cursor: crosshair;
+  border: 1px solid var(--accent);
+  max-width: 100%;
+  height: auto;
 }
 
 /* ---- Tab 7: Game Asset Screening & Direct Import ---- */

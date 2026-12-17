@@ -565,48 +565,188 @@
 
     <!-- STEP 6: 2D RIGGING -->
     <section id="tab-step6" class="tab-panel">
+      <div class="card rig-prompt-card" style="margin-bottom: 14px;">
+        <div class="card-header-row" style="margin-bottom: 8px;">
+          <h2>0. 一键生成 Google 拆件平铺图提示词（解决挥手粘连躯干 · 方案一）</h2>
+          <div class="btn-row" style="margin:0;">
+            <a id="btnRigDownloadRef" class="btn btn-sm btn-outline disabled" download="character_ref.png">下载当前参考图（传给 Google）</a>
+            <button id="btnRigSwitchConnected" class="btn btn-sm btn-outline">已拿到拆件图 → 切到平铺切片</button>
+          </div>
+        </div>
+        <div class="rig-prompt-controls">
+          <select id="rigPromptPreset" class="mini-select">
+            <option value="standard_8" selected>标准 9 件：头+无遮挡躯干+披风+双节臂×2+双腿（推荐）</option>
+            <option value="simple_6">精简 6 件：头+躯干+整臂×2+双腿</option>
+            <option value="detailed_10">高精细 11 件：双节臂+双节腿+披风</option>
+          </select>
+          <select id="rigPromptStyle" class="mini-select">
+            <option value="match_ref" selected>严格保持参考图原画风（推荐）</option>
+            <option value="lost_castle_lamb">《失落城堡2 × 咩咩启示录》粗墨线</option>
+            <option value="dark_fantasy">暗黑哥特 / 银河城风</option>
+            <option value="dont_starve_paper">《饥荒》手绘纸片风</option>
+            <option value="brewland_paper">《酒的世界》暖色纸片</option>
+            <option value="anime_cel">日系赛璐璐</option>
+            <option value="hand_painted">2D 厚涂插画风</option>
+          </select>
+          <select id="rigPromptBackdrop" class="mini-select">
+            <option value="green" selected>绿幕 (#00FF00)</option>
+            <option value="magenta">品红幕 (#FF00FF)</option>
+            <option value="white">纯白底 (#FFFFFF)</option>
+          </select>
+          <input type="text" id="rigPromptDesc" style="flex:1; min-width:210px;" placeholder="可选补充描述（附带原图给 Google 时可留空，如：witch hunter with hat）" />
+          <label class="checkbox-inline" style="margin:0;">
+            <input type="checkbox" id="rigPromptUseRef" checked />
+            附带原图拆解
+          </label>
+          <label class="checkbox-inline" style="margin:0;">
+            <input type="checkbox" id="rigPromptIncludeWeapon" />
+            额外拆独立武器
+          </label>
+          <button id="btnRigGenCopyPrompt" class="btn btn-primary">一键生成并复制给 Google</button>
+        </div>
+        <textarea id="rigPromptOutput" rows="3" style="margin-top:8px;" placeholder="点击「一键生成并复制给 Google」自动生成拆件提示词…"></textarea>
+        <p class="hint" style="margin:6px 0 0;">
+          用法：打开 Google Flow / Gemini 上传右侧参考图 + 粘贴上方提示词 → 保存生成图 → 点右上角「已拿到拆件图 → 切到平铺切片」上传，切片后点「自动拼装站姿」即可自由挥臂。
+        </p>
+      </div>
+
       <div class="grid-workbench">
         <div class="card">
           <div class="card-header-row">
-            <h2>2D 拆件骨骼拼装画布</h2>
-            <div class="btn-row" style="align-items:center;">
+            <h2>2D 骨骼拼装 &amp; 软蒙皮网格画布</h2>
+            <div class="btn-row" style="align-items:center; margin:0; flex-wrap:wrap;">
               <label class="checkbox-inline" style="margin:0;">
-                <input type="checkbox" id="rigExplodePreview" />
-                拆开预览（爆炸视图）
+                <input type="checkbox" id="rigShowBones" checked />
+                显示骨骼
               </label>
-              <span class="hint" style="margin:0;">左键拖拽调位置 · Shift+拖拽调红点 Pivot</span>
+              <label id="rigExplodeWrap" class="checkbox-inline" style="margin:0;">
+                <input type="checkbox" id="rigExplodePreview" />
+                拆开预览
+              </label>
+              <label id="rigMeshOverlayWrap" class="checkbox-inline" style="margin:0;">
+                <input type="checkbox" id="rigShowMesh" checked />
+                显示网格
+              </label>
+              <label id="rigWeightOverlayWrap" class="checkbox-inline" style="margin:0;">
+                <input type="checkbox" id="rigShowWeights" />
+                权重热力图
+              </label>
+              <button id="btnRigResetView" class="btn btn-sm btn-ghost">重置视角</button>
             </div>
           </div>
+
           <div class="preview-stage-wrap">
             <canvas id="rigCanvas" width="640" height="520"></canvas>
           </div>
-          <div class="toolbar-row" style="flex-wrap:wrap; gap:8px;">
+
+          <div class="rig-anim-bar">
+            <select id="rigAnimMode" class="mini-select">
+              <option value="pose" selected>姿态编辑</option>
+              <option value="idle">试播：待机 (Idle)</option>
+              <option value="walk">试播：行走 (Walk)</option>
+              <option value="attack">试播：攻击 (Attack)</option>
+            </select>
+            <button id="btnRigAnimToggle" class="btn btn-sm btn-outline">暂停</button>
+            <label class="rig-mini-ctrl">
+              速度
+              <input type="range" id="rigAnimSpeed" min="0.3" max="2.0" step="0.1" value="1.0" style="width:72px;" />
+            </label>
+            <label class="rig-mini-ctrl">
+              测试旋转
+              <input type="range" id="rigRotSlider" min="-180" max="180" step="1" value="0" style="width:88px;" />
+              <span id="rigRotVal" style="min-width:34px; text-align:right;">0°</span>
+            </label>
+            <button id="btnRigBakeRot" class="btn btn-sm btn-outline" title="将当前测试旋转写入该部件的静止基准角（用于摆正歪斜的腿/臂）">设为基准角</button>
+            <button id="btnRigResetPose" class="btn btn-sm btn-ghost">归零姿态</button>
+            <label class="rig-mini-ctrl">
+              缩放
+              <input type="range" id="rigZoomSlider" min="0.5" max="2.5" step="0.05" value="1.0" style="width:68px;" />
+            </label>
+          </div>
+          <p class="hint" style="margin:6px 0 10px;">
+            左键点选并拖拽部件 / 骨骼 / 青色挂点；<b>Shift+拖拽</b>调红点 Pivot（不漂移）或仅移蒙皮关节；滚轮缩放画布。
+          </p>
+
+          <div class="toolbar-row" style="flex-wrap:wrap; gap:8px; margin-bottom:8px;">
             <input type="file" id="rigSheetInput" accept="image/*" style="width:auto; flex:1; min-width:180px;" />
+            <button id="btnUseExistingRigImg" class="btn btn-outline">用当前立绘生成</button>
+            <button id="btnSliceRigSheet" class="btn btn-primary">生成 / 切片骨骼</button>
+          </div>
+          <div class="toolbar-row" style="flex-wrap:wrap; gap:8px;">
             <select id="rigSliceMode" class="mini-select">
-              <option value="chroma" selected>纯色键切片</option>
-              <option value="hybrid">AI+纯色切片</option>
+              <option value="hybrid" selected>AI+纯色切片（去绿边推荐）</option>
+              <option value="chroma">纯色键切片</option>
             </select>
             <select id="rigSplitStrategy" class="mini-select">
-              <option value="auto" selected>自动（整图自动拆件 / 平铺切片）</option>
-              <option value="whole_body">强制整图自动拆件</option>
-              <option value="connected">仅平铺图连通域切片</option>
+              <option value="skinned_mesh" selected>单图软蒙皮网格（Polygon2D · 不切碎推荐）</option>
+              <option value="auto">自动（整图分件 / 平铺图连通域切片）</option>
+              <option value="connected">仅平铺图连通域切片（换装纸片推荐）</option>
+              <option value="whole_body">强制整图分件</option>
             </select>
-            <label style="display:flex; align-items:center; gap:4px; font-size:12px; color:var(--muted);">
+            <select id="rigFacing" class="mini-select">
+              <option value="side_right" selected>朝右 (Side Right)</option>
+              <option value="side_left">朝左 (Side Left)</option>
+              <option value="front">正面 (Front)</option>
+            </select>
+            <label class="rig-mini-ctrl">
               颈线%
-              <input type="number" id="rigNeckRatio" value="40" min="22" max="55" style="width:58px;" />
+              <input type="number" id="rigNeckRatio" value="40" min="22" max="55" style="width:54px;" />
             </label>
-            <label style="display:flex; align-items:center; gap:4px; font-size:12px; color:var(--muted);">
+            <label class="rig-mini-ctrl">
               胯线%
-              <input type="number" id="rigHipRatio" value="69" min="56" max="84" style="width:58px;" />
+              <input type="number" id="rigHipRatio" value="69" min="56" max="84" style="width:54px;" />
             </label>
-            <button id="btnSliceRigSheet" class="btn btn-primary">自动切片拆件</button>
+            <label class="rig-mini-ctrl">
+              网格密度
+              <input type="number" id="rigMeshDensity" value="18" min="8" max="36" style="width:54px;" />
+            </label>
+          </div>
+
+          <!-- Inline Part Mask Editor -->
+          <div id="rigPartMaskCard" class="rig-mask-card hidden">
+            <div class="card-header-row" style="margin-bottom:8px;">
+              <h3 id="rigPartMaskTitle" style="margin:0; font-size:14px;">部件遮罩精修</h3>
+              <button id="btnRigMaskClose" class="btn btn-sm btn-ghost">收起</button>
+            </div>
+            <div class="toolbar-row" style="margin-bottom:8px;">
+              <button id="btnRigMaskErase" class="btn btn-sm btn-primary">擦除多余边缘</button>
+              <button id="btnRigMaskRestore" class="btn btn-sm btn-outline">恢复原图像素</button>
+              <label class="rig-mini-ctrl">
+                笔刷大小
+                <input type="range" id="rigMaskBrushSize" min="3" max="48" value="14" style="width:90px;" />
+              </label>
+              <button id="btnRigMaskUndo" class="btn btn-sm btn-ghost">撤销</button>
+              <button id="btnRigMaskSave" class="btn btn-sm btn-primary">保存部件遮罩</button>
+            </div>
+            <div class="mask-canvas-wrap" style="max-height:320px; margin-top:0;">
+              <canvas id="rigPartMaskCanvas"></canvas>
+            </div>
           </div>
         </div>
 
         <div class="card">
-          <h2>骨骼层级 · Pivot · Godot 挂点</h2>
+          <div class="card-header-row">
+            <h2>骨骼层级 · Pivot · 权重 · 导出</h2>
+            <span id="rigStatsBadge" class="rig-mode-badge">未生成</span>
+          </div>
+
+          <div id="rigModeBar" class="btn-row" style="margin-bottom:8px;">
+            <button id="rigModeSwitchMesh" class="btn btn-sm btn-outline">软蒙皮网格模式</button>
+            <button id="rigModeSwitchParts" class="btn btn-sm btn-outline">刚体拆件模式</button>
+          </div>
+
+          <div id="rigPresetBar" class="rig-preset-bar">
+            <select id="rigPresetSelect" class="mini-select" style="flex:1; min-width:130px;"></select>
+            <button id="btnRigLoadPreset" class="btn btn-sm btn-primary">加载方案</button>
+            <button id="btnRigSavePreset" class="btn btn-sm btn-outline">另存新方案</button>
+            <button id="btnRigOverwritePreset" class="btn btn-sm btn-outline">覆盖更新</button>
+            <button id="btnRigDeletePreset" class="btn btn-sm btn-ghost">删除</button>
+          </div>
+
+          <div id="rigQuickActions" class="btn-row" style="margin-bottom:8px; flex-wrap:wrap;"></div>
+
           <div id="rigPartsList" class="rig-parts-list">
-            <p class="hint">请先在左侧上传 Banana 3 生成的拆件平铺图，点击「自动切片拆件」。</p>
+            <p class="hint">请先在左侧上传拆件平铺图或直接点击「用当前立绘生成」，推荐使用「单图软蒙皮网格」或「平铺图连通域切片」。</p>
           </div>
 
           <div class="divider"></div>
@@ -615,8 +755,12 @@
               <label>Godot Rig 资源路径</label>
               <input type="text" id="rigGodotResDir" value="res://assets/rigs" />
             </div>
-            <div class="form-row" style="display:flex; align-items:flex-end;">
-              <label class="checkbox-inline" style="margin-bottom:8px;">
+            <div class="form-row" style="display:flex; flex-direction:column; justify-content:flex-end; gap:6px;">
+              <label class="checkbox-inline" style="margin:0;">
+                <input type="checkbox" id="rigIncludeAnims" checked />
+                附带 idle / walk / attack 动画
+              </label>
+              <label class="checkbox-inline" style="margin:0;">
                 <input type="checkbox" id="rigDirectGodot" />
                 直写本地 Godot 工程
               </label>
@@ -625,7 +769,7 @@
 
           <div class="btn-row">
             <button id="btnSaveRig" class="btn btn-outline">保存骨骼配置</button>
-            <button id="btnExportRig" class="btn btn-primary">导出 Godot Skeleton2D (.tscn)</button>
+            <button id="btnExportRig" class="btn btn-primary">导出 Godot 4 (.tscn)</button>
           </div>
           <div id="rigExportResult" class="meta-bar"></div>
         </div>

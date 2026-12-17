@@ -859,7 +859,11 @@ def process_static_asset(
     }
 
 
-def _tight_crop_part(rgba_img: Image.Image, mask_u8: np.ndarray, padding: int = 4) -> tuple[Image.Image, list[int], int] | None:
+def _tight_crop_part(
+    rgba_img: Image.Image,
+    mask_u8: np.ndarray,
+    padding: int = 4,
+) -> tuple[Image.Image, Image.Image, Image.Image, list[int], int] | None:
     ys, xs = np.where(mask_u8 > 25)
     area = int(len(xs))
     if area < 80:
@@ -873,9 +877,13 @@ def _tight_crop_part(rgba_img: Image.Image, mask_u8: np.ndarray, padding: int = 
     arr = np.array(rgba_img).copy()
     sub_rgba = arr[y0:y1, x0:x1].copy()
     sub_mask = mask_u8[y0:y1, x0:x1]
-    sub_rgba[:, :, 3] = np.minimum(sub_rgba[:, :, 3], sub_mask)
+    sub_alpha = np.minimum(sub_rgba[:, :, 3], sub_mask).astype(np.uint8)
+    sub_rgba[:, :, 3] = sub_alpha
+
     part_img = Image.fromarray(sub_rgba, mode="RGBA")
-    return part_img, [x0, y0, x1 - x0, y1 - y0], area
+    source_img = Image.fromarray(arr[y0:y1, x0:x1, :3], mode="RGB")
+    mask_img = Image.fromarray(sub_alpha, mode="L")
+    return part_img, source_img, mask_img, [x0, y0, x1 - x0, y1 - y0], area
 
 
 def decompose_whole_character(
@@ -886,8 +894,9 @@ def decompose_whole_character(
     hip_ratio: float = 0.69,
     overlap_px: int = 8,
     padding: int = 4,
+    facing: str = "side_right",
 ) -> list[dict[str, Any]]:
-    """Auto-decompose a single full-body character sprite into modular skeletal parts with joint overlap."""
+    """Auto-decompose a single full-body character sprite into modular skeletal parts with rounded joint caps."""
     bx, by, bw, bh = bbox
     fg = (alpha > 25).astype(np.uint8)
     sheet_h, sheet_w = fg.shape
@@ -949,60 +958,193 @@ def decompose_whole_character(
     ov = max(4, overlap_px)
     ov_h = max(2, ov // 2)
 
-    def _rect_mask(x_a: int, y_a: int, x_b: int, y_b: int) -> np.ndarray:
-        m = np.zeros((sheet_h, sheet_w), dtype=np.uint8)
+    def _capsule_mask(
+        x_a: int,
+        y_a: int,
+        x_b: int,
+        y_b: int,
+        caps: list[tuple[int, int, int, int]] | None = None,
+    ) -> np.ndarray:
+        """Create a soft-joint part alpha mask combining a core region with optional elliptical joint caps."""
+        region = np.zeros((sheet_h, sheet_w), dtype=np.uint8)
         xa = max(0, x_a)
         ya = max(0, y_a)
         xb = min(sheet_w, x_b)
         yb = min(sheet_h, y_b)
         if xb > xa and yb > ya:
-            m[ya:yb, xa:xb] = alpha[ya:yb, xa:xb]
-        return m
+            region[ya:yb, xa:xb] = 255
+        if caps:
+            for cx_p, cy_p, rx_p, ry_p in caps:
+                cv2.ellipse(
+                    region,
+                    (int(cx_p), int(cy_p)),
+                    (max(2, int(rx_p)), max(2, int(ry_p))),
+                    0.0,
+                    0.0,
+                    360.0,
+                    255,
+                    -1,
+                )
+        return np.where(region > 0, alpha, 0).astype(np.uint8)
 
-    specs = [
-        {
-            "name": "torso",
-            "mask": _rect_mask(core_l - ov_h, neck_y - ov_h, core_r + ov_h, hip_y + ov_h),
-            "z_index": 2,
-            "is_root": True,
-            "pivot_mode": "center",
-        },
-        {
-            "name": "head",
-            "mask": _rect_mask(bx, by, bx + bw, neck_y + ov),
-            "z_index": 4,
-            "is_root": False,
-            "pivot_mode": "neck",
-        },
-        {
-            "name": "cape_back",
-            "mask": _rect_mask(bx, neck_y - ov_h, core_l + ov_h, hip_y + int(0.14 * bh)),
-            "z_index": 0,
-            "is_root": False,
-            "pivot_mode": "shoulder_r",
-        },
-        {
-            "name": "arm_front",
-            "mask": _rect_mask(core_r - ov_h, neck_y - ov_h, bx + bw, hip_y + ov),
-            "z_index": 5,
-            "is_root": False,
-            "pivot_mode": "shoulder_l",
-        },
-        {
-            "name": "leg_l",
-            "mask": _rect_mask(bx, hip_y - ov_h, leg_split_x + ov_h, by + bh),
-            "z_index": 1,
-            "is_root": False,
-            "pivot_mode": "hip",
-        },
-        {
-            "name": "leg_r",
-            "mask": _rect_mask(leg_split_x - ov_h, hip_y - ov_h, bx + bw, by + bh),
-            "z_index": 3,
-            "is_root": False,
-            "pivot_mode": "hip",
-        },
-    ]
+    cap_r = max(10, int(round(0.14 * body_w)))
+    leg_l_cx = int(round((max(bx, core_l) + leg_split_x) * 0.5))
+    leg_r_cx = int(round((leg_split_x + min(bx + bw, core_r)) * 0.5))
+    shoulder_y = neck_y + max(6, int(0.12 * (hip_y - neck_y)))
+
+    if facing == "front":
+        specs = [
+            {
+                "name": "torso",
+                "mask": _capsule_mask(
+                    core_l - ov_h,
+                    neck_y - ov_h,
+                    core_r + ov_h,
+                    hip_y + ov_h,
+                    caps=[(torso_cx, neck_y, max(10, (core_r - core_l) // 2), cap_r), (torso_cx, hip_y, max(10, (core_r - core_l) // 2), cap_r)],
+                ),
+                "z_index": 2,
+                "is_root": True,
+                "pivot_mode": "center",
+            },
+            {
+                "name": "head",
+                "mask": _capsule_mask(bx, by, bx + bw, neck_y + ov, caps=[(torso_cx, neck_y + ov, max(12, int(0.22 * body_w)), cap_r)]),
+                "z_index": 4,
+                "is_root": False,
+                "pivot_mode": "neck",
+            },
+            {
+                "name": "arm_l",
+                "mask": _capsule_mask(bx, neck_y - ov_h, core_l + ov_h, hip_y + ov, caps=[(core_l, shoulder_y, cap_r, cap_r)]),
+                "z_index": 5,
+                "is_root": False,
+                "pivot_mode": "shoulder_r",
+            },
+            {
+                "name": "arm_r",
+                "mask": _capsule_mask(core_r - ov_h, neck_y - ov_h, bx + bw, hip_y + ov, caps=[(core_r, shoulder_y, cap_r, cap_r)]),
+                "z_index": 5,
+                "is_root": False,
+                "pivot_mode": "shoulder_l",
+            },
+            {
+                "name": "leg_l",
+                "mask": _capsule_mask(bx, hip_y - ov_h, leg_split_x + ov_h, by + bh, caps=[(leg_l_cx, hip_y, cap_r, cap_r)]),
+                "z_index": 1,
+                "is_root": False,
+                "pivot_mode": "hip",
+            },
+            {
+                "name": "leg_r",
+                "mask": _capsule_mask(leg_split_x - ov_h, hip_y - ov_h, bx + bw, by + bh, caps=[(leg_r_cx, hip_y, cap_r, cap_r)]),
+                "z_index": 1,
+                "is_root": False,
+                "pivot_mode": "hip",
+            },
+        ]
+    elif facing == "side_left":
+        specs = [
+            {
+                "name": "torso",
+                "mask": _capsule_mask(
+                    core_l - ov_h,
+                    neck_y - ov_h,
+                    core_r + ov_h,
+                    hip_y + ov_h,
+                    caps=[(torso_cx, neck_y, max(10, (core_r - core_l) // 2), cap_r), (torso_cx, hip_y, max(10, (core_r - core_l) // 2), cap_r)],
+                ),
+                "z_index": 2,
+                "is_root": True,
+                "pivot_mode": "center",
+            },
+            {
+                "name": "head",
+                "mask": _capsule_mask(bx, by, bx + bw, neck_y + ov, caps=[(torso_cx, neck_y + ov, max(12, int(0.22 * body_w)), cap_r)]),
+                "z_index": 4,
+                "is_root": False,
+                "pivot_mode": "neck",
+            },
+            {
+                "name": "cape_back",
+                "mask": _capsule_mask(core_r - ov_h, neck_y - ov_h, bx + bw, hip_y + int(0.14 * bh), caps=[(core_r, shoulder_y, cap_r, cap_r)]),
+                "z_index": 0,
+                "is_root": False,
+                "pivot_mode": "shoulder_l",
+            },
+            {
+                "name": "arm_front",
+                "mask": _capsule_mask(bx, neck_y - ov_h, core_l + ov_h, hip_y + ov, caps=[(core_l, shoulder_y, cap_r, cap_r)]),
+                "z_index": 5,
+                "is_root": False,
+                "pivot_mode": "shoulder_r",
+            },
+            {
+                "name": "leg_l",
+                "mask": _capsule_mask(bx, hip_y - ov_h, leg_split_x + ov_h, by + bh, caps=[(leg_l_cx, hip_y, cap_r, cap_r)]),
+                "z_index": 3,
+                "is_root": False,
+                "pivot_mode": "hip",
+            },
+            {
+                "name": "leg_r",
+                "mask": _capsule_mask(leg_split_x - ov_h, hip_y - ov_h, bx + bw, by + bh, caps=[(leg_r_cx, hip_y, cap_r, cap_r)]),
+                "z_index": 1,
+                "is_root": False,
+                "pivot_mode": "hip",
+            },
+        ]
+    else:  # side_right
+        specs = [
+            {
+                "name": "torso",
+                "mask": _capsule_mask(
+                    core_l - ov_h,
+                    neck_y - ov_h,
+                    core_r + ov_h,
+                    hip_y + ov_h,
+                    caps=[(torso_cx, neck_y, max(10, (core_r - core_l) // 2), cap_r), (torso_cx, hip_y, max(10, (core_r - core_l) // 2), cap_r)],
+                ),
+                "z_index": 2,
+                "is_root": True,
+                "pivot_mode": "center",
+            },
+            {
+                "name": "head",
+                "mask": _capsule_mask(bx, by, bx + bw, neck_y + ov, caps=[(torso_cx, neck_y + ov, max(12, int(0.22 * body_w)), cap_r)]),
+                "z_index": 4,
+                "is_root": False,
+                "pivot_mode": "neck",
+            },
+            {
+                "name": "cape_back",
+                "mask": _capsule_mask(bx, neck_y - ov_h, core_l + ov_h, hip_y + int(0.14 * bh), caps=[(core_l, shoulder_y, cap_r, cap_r)]),
+                "z_index": 0,
+                "is_root": False,
+                "pivot_mode": "shoulder_r",
+            },
+            {
+                "name": "arm_front",
+                "mask": _capsule_mask(core_r - ov_h, neck_y - ov_h, bx + bw, hip_y + ov, caps=[(core_r, shoulder_y, cap_r, cap_r)]),
+                "z_index": 5,
+                "is_root": False,
+                "pivot_mode": "shoulder_l",
+            },
+            {
+                "name": "leg_l",
+                "mask": _capsule_mask(bx, hip_y - ov_h, leg_split_x + ov_h, by + bh, caps=[(leg_l_cx, hip_y, cap_r, cap_r)]),
+                "z_index": 1,
+                "is_root": False,
+                "pivot_mode": "hip",
+            },
+            {
+                "name": "leg_r",
+                "mask": _capsule_mask(leg_split_x - ov_h, hip_y - ov_h, bx + bw, by + bh, caps=[(leg_r_cx, hip_y, cap_r, cap_r)]),
+                "z_index": 3,
+                "is_root": False,
+                "pivot_mode": "hip",
+            },
+        ]
 
     parts: list[dict[str, Any]] = []
     root_id = "part_00"
@@ -1010,7 +1152,7 @@ def decompose_whole_character(
         cropped = _tight_crop_part(rgba_img, sp["mask"], padding=padding)
         if cropped is None:
             continue
-        part_img, [x0, y0, pw, ph], area = cropped
+        part_img, source_img, mask_img, [x0, y0, pw, ph], area = cropped
         idx = len(parts)
         pid = f"part_{idx:02d}"
         if sp["is_root"]:
@@ -1038,6 +1180,8 @@ def decompose_whole_character(
                 "id": pid,
                 "name": sp["name"],
                 "image": part_img,
+                "source_image": source_img,
+                "mask_image": mask_img,
                 "width": pw,
                 "height": ph,
                 "area": area,
@@ -1067,6 +1211,8 @@ def slice_parts_sheet(
     split_strategy: str = "auto",
     neck_ratio: float = 0.40,
     hip_ratio: float = 0.69,
+    facing: str = "side_right",
+    erode_px: int = 0,
 ) -> tuple[list[dict[str, Any]], tuple[int, int]]:
     """Extract separated 2D skeletal body parts from either a modular sheet or a single whole-body sprite."""
     pil_src = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
@@ -1087,6 +1233,7 @@ def slice_parts_sheet(
             chroma_sensitivity=chroma_sensitivity,
             chroma_softness=chroma_softness,
             despill_strength=despill_strength,
+            erode_px=erode_px,
             denoise_specks=denoise_specks,
         )
 
@@ -1095,9 +1242,9 @@ def slice_parts_sheet(
     # Dilate slightly so tiny disconnected ink dots stay attached to their main part
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     grouped = cv2.dilate(fg_bin, k, iterations=1)
-    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(grouped, connectivity=8)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(grouped, connectivity=8)
 
-    raw_boxes: list[tuple[int, int, int, int, int]] = []
+    raw_boxes: list[tuple[int, int, int, int, int, int]] = []
     for lbl in range(1, num_labels):
         x = int(stats[lbl, cv2.CC_STAT_LEFT])
         y = int(stats[lbl, cv2.CC_STAT_TOP])
@@ -1106,7 +1253,7 @@ def slice_parts_sheet(
         area = int(stats[lbl, cv2.CC_STAT_AREA])
         if area < min_area or w < 8 or h < 8:
             continue
-        raw_boxes.append((x, y, w, h, area))
+        raw_boxes.append((x, y, w, h, area, lbl))
 
     if split_strategy == "whole_body" or (split_strategy == "auto" and len(raw_boxes) == 1):
         ys_all, xs_all = np.where(fg_bin > 0)
@@ -1116,29 +1263,68 @@ def slice_parts_sheet(
             bw = int(xs_all.max() - bx + 1)
             bh = int(ys_all.max() - by + 1)
             whole_parts = decompose_whole_character(
-                rgba_img, alpha, (bx, by, bw, bh),
-                neck_ratio=neck_ratio, hip_ratio=hip_ratio, padding=padding,
+                rgba_img,
+                alpha,
+                (bx, by, bw, bh),
+                neck_ratio=neck_ratio,
+                hip_ratio=hip_ratio,
+                padding=padding,
+                facing=facing,
             )
             if whole_parts:
                 return whole_parts, (sheet_w, sheet_h)
 
-    raw_boxes.sort(key=lambda b: (b[1] // 80, b[0]))
-    default_names = ["head", "torso", "arm_l", "arm_r", "leg_l", "leg_r", "weapon", "flask"]
+    row_band = max(48, sheet_h // 8)
+    raw_boxes.sort(key=lambda b: (b[1] // row_band, b[0]))
+    if len(raw_boxes) >= 8 and facing != "front":
+        default_names = [
+            "head",
+            "torso",
+            "cape_back",
+            "arm_front_upper",
+            "arm_front_lower",
+            "arm_back_upper",
+            "arm_back_lower",
+            "leg_l",
+            "leg_r",
+            "weapon",
+            "flask",
+        ]
+    else:
+        default_names = ["head", "torso", "arm_l", "arm_r", "leg_l", "leg_r", "weapon", "flask"]
 
+    rgba_arr = np.array(rgba_img)
     parts: list[dict[str, Any]] = []
-    for idx, (x, y, w, h, area) in enumerate(raw_boxes):
+    name_to_id: dict[str, str] = {}
+    for idx, (x, y, w, h, area, lbl) in enumerate(raw_boxes):
         x0 = max(0, x - padding)
         y0 = max(0, y - padding)
         x1 = min(sheet_w, x + w + padding)
         y1 = min(sheet_h, y + h + padding)
-        part_img = rgba_img.crop((x0, y0, x1, y1))
+        sub_rgba = rgba_arr[y0:y1, x0:x1].copy()
+        comp_mask = labels[y0:y1, x0:x1] == lbl
+        sub_alpha = np.where(comp_mask, sub_rgba[:, :, 3], 0).astype(np.uint8)
+        sub_rgba[:, :, 3] = sub_alpha
+        part_img = Image.fromarray(sub_rgba, mode="RGBA")
+        source_img = Image.fromarray(rgba_arr[y0:y1, x0:x1, :3], mode="RGB")
+        mask_img = Image.fromarray(sub_alpha, mode="L")
         pw, ph = part_img.size
         part_name = default_names[idx] if idx < len(default_names) else f"part_{idx}"
+        pid = f"part_{idx:02d}"
+        name_to_id[part_name] = pid
+        if part_name == "head":
+            piv_y = round(ph * 0.85, 1)
+        elif "arm" in part_name or "leg" in part_name or "cape" in part_name:
+            piv_y = round(min(18.0, ph * 0.22), 1)
+        else:
+            piv_y = round(ph / 2.0, 1)
         parts.append(
             {
-                "id": f"part_{idx:02d}",
+                "id": pid,
                 "name": part_name,
                 "image": part_img,
+                "source_image": source_img,
+                "mask_image": mask_img,
                 "width": pw,
                 "height": ph,
                 "area": area,
@@ -1146,9 +1332,70 @@ def slice_parts_sheet(
                 "pos_x": round(x0 + pw / 2.0, 1),
                 "pos_y": round(y0 + ph / 2.0, 1),
                 "pivot_x": round(pw / 2.0, 1),
-                "pivot_y": round(ph * 0.85 if part_name == "head" else ph * 0.25 if "arm" in part_name or "leg" in part_name else ph / 2.0, 1),
-                "parent_id": "part_01" if idx != 1 and len(raw_boxes) > 1 else "",
+                "pivot_y": piv_y,
+                "parent_id": "",
                 "z_index": idx,
             }
         )
+
+    torso_id = name_to_id.get("torso") or (parts[1]["id"] if len(parts) > 1 else (parts[0]["id"] if parts else ""))
+    for pt in parts:
+        pname = pt["name"]
+        if pt["id"] == torso_id:
+            pt["parent_id"] = ""
+        elif pname.endswith("_lower"):
+            upper_id = name_to_id.get(pname[:-6] + "_upper")
+            pt["parent_id"] = upper_id or torso_id
+        else:
+            pt["parent_id"] = torso_id
+
     return parts, (sheet_w, sheet_h)
+
+
+def reapply_rig_part_mask(
+    parts_dir: Path,
+    part_meta: dict[str, Any],
+    new_mask_bytes: bytes,
+    sheet_path: Path | None = None,
+) -> dict[str, Any]:
+    """Update a rig part's alpha mask from manual brush edits while preserving original RGB pixels."""
+    part_path = parts_dir / part_meta["file"]
+    if not part_path.exists():
+        raise FileNotFoundError(f"找不到部件文件: {part_meta['file']}")
+
+    pid = part_meta["id"]
+    source_file = part_meta.get("source_file") or f"{pid}_src.png"
+    mask_file = part_meta.get("mask_file") or f"{pid}_mask.png"
+    src_path = parts_dir / source_file
+
+    if src_path.exists():
+        src_rgb = Image.open(src_path).convert("RGB")
+    elif sheet_path is not None and sheet_path.exists() and part_meta.get("sheet_bbox"):
+        x0, y0, pw, ph = [int(v) for v in part_meta["sheet_bbox"]]
+        sheet_img = Image.open(sheet_path).convert("RGB")
+        src_rgb = sheet_img.crop((x0, y0, x0 + pw, y0 + ph))
+        src_rgb.save(src_path)
+    else:
+        src_rgb = Image.open(part_path).convert("RGB")
+        src_rgb.save(src_path)
+
+    w, h = src_rgb.size
+    mask_img = Image.open(io.BytesIO(new_mask_bytes)).convert("L")
+    if mask_img.size != (w, h):
+        mask_img = mask_img.resize((w, h), Image.Resampling.BILINEAR)
+
+    rgb_arr = np.array(src_rgb, dtype=np.uint8)
+    alpha_arr = np.array(mask_img, dtype=np.uint8)
+    rgba_arr = np.dstack([rgb_arr, alpha_arr])
+
+    Image.fromarray(rgba_arr, mode="RGBA").save(part_path)
+    mask_img.save(parts_dir / mask_file)
+
+    return {
+        "source_file": source_file,
+        "source_rel_path": f"rig/parts/{source_file}",
+        "mask_file": mask_file,
+        "mask_rel_path": f"rig/parts/{mask_file}",
+        "width": w,
+        "height": h,
+    }

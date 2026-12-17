@@ -30,11 +30,35 @@
     },
     rigEditor: {
       selectedId: null,
+      selectedKind: "part", // "part" | "bone" | "slot"
       dragging: false,
-      dragMode: "pos",
+      dragMode: "pos", // "pos" | "pivot" | "tip" | "joint_only" | "slot" | "pan"
+      dragViewport: null,
+      movedMeshBone: false,
       lastX: 0,
       lastY: 0,
+      zoom: 1.0,
+      panX: 0,
+      panY: 0,
       partImgs: new Map(),
+      meshImg: null,
+      meshImgKey: "",
+      animMode: "pose",
+      animPlaying: true,
+      animTime: 0,
+      lastFrameTs: 0,
+      animSpeed: 1.0,
+      testRotations: {},
+      selectedPresetId: "",
+      maskEdit: {
+        open: false,
+        partId: null,
+        srcImg: null,
+        maskCanvas: null,
+        brushMode: "erase",
+        drawing: false,
+        undoStack: [],
+      },
     },
     gameAssets: {
       loaded: false,
@@ -91,6 +115,9 @@
       syncExportActionDropdown();
     } else if (tabKey === "step6") {
       renderRigEditor();
+      if ($("rigPromptOutput") && !$("rigPromptOutput").value.trim()) {
+        refreshRigPartsPrompt(false).catch(() => {});
+      }
     } else if (tabKey === "step7") {
       populateStudioAssetsDropdown();
       if (!state.gameAssets.loaded) {
@@ -114,11 +141,25 @@
     });
   }
 
+  function resetRigEditorState() {
+    state.rigEditor.selectedId = null;
+    state.rigEditor.selectedKind = "part";
+    state.rigEditor.testRotations = {};
+    state.rigEditor.meshImg = null;
+    state.rigEditor.meshImgKey = "";
+    state.rigEditor.animTime = 0;
+    state.rigEditor.zoom = 1.0;
+    state.rigEditor.panX = 0;
+    state.rigEditor.panY = 0;
+    if (typeof closeRigPartMaskEditor === "function") closeRigPartMaskEditor();
+  }
+
   async function selectProject(projectId) {
     const data = await api(`/api/projects/${encodeURIComponent(projectId)}`);
     state.currentProject = data.project;
     const actions = Object.keys(state.currentProject.actions || {});
     state.currentAction = actions.length > 0 ? actions[0] : "idle";
+    resetRigEditorState();
     renderProjectSelect();
     renderAllViews();
   }
@@ -134,6 +175,7 @@
     state.projects.unshift(data.project);
     state.currentProject = data.project;
     state.currentAction = "idle";
+    resetRigEditorState();
     renderProjectSelect();
     renderAllViews();
     toast(`已创建项目：${data.project.name}`);
@@ -437,6 +479,17 @@
 
   function animationTick(ts) {
     requestAnimationFrame(animationTick);
+
+    const rigTab = $("tab-step6");
+    if (rigTab && rigTab.classList.contains("active") && state.rigEditor.animMode !== "pose" && state.rigEditor.animPlaying) {
+      const dt = state.rigEditor.lastFrameTs ? Math.min(0.05, (ts - state.rigEditor.lastFrameTs) / 1000) : 0.016;
+      state.rigEditor.animTime += dt * (state.rigEditor.animSpeed || 1.0);
+      state.rigEditor.lastFrameTs = ts;
+      drawRigCanvas();
+    } else {
+      state.rigEditor.lastFrameTs = ts;
+    }
+
     const canvas = $("previewCanvas");
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
@@ -1155,68 +1208,870 @@ Unity / UE 提示：
     };
   }
 
-  // ---- Step 6: 2D Rigging Editor ----
+  // ---- Step 6: 2D Rigging Editor (Parts + Skinned Polygon2D Mesh) ----
+  function getActiveRigMode(rig) {
+    if (!rig) return "parts";
+    if (rig.rig_mode === "skinned_mesh" && rig.skinned_mesh) return "skinned_mesh";
+    if (rig.parts && rig.parts.length > 0) return "parts";
+    if (rig.skinned_mesh) return "skinned_mesh";
+    return "parts";
+  }
+
+  function classifyRigRole(name, isRoot, facing = "side_right") {
+    const n = String(name || "").toLowerCase().trim();
+    if (isRoot || n.includes("torso") || n.includes("pelvis") || n === "root") return "root";
+    if (n.includes("chest") || n.includes("spine")) return "chest";
+    if (n.includes("head")) return "head";
+    if (n.includes("cape") || n.includes("cloak")) return "cape";
+    if (n.includes("leg_l") || n.includes("thigh_l")) return (n.includes("lower") || n.includes("calf") || n.includes("shin")) ? "leg_l_lower" : "leg_l_upper";
+    if (n.includes("leg_r") || n.includes("thigh_r")) return (n.includes("lower") || n.includes("calf") || n.includes("shin")) ? "leg_r_lower" : "leg_r_upper";
+    if (n.includes("arm_front") || n.includes("hand_front")) return (n.includes("lower") || n.includes("forearm")) ? "arm_front_lower" : "arm_front_upper";
+    if (n.includes("arm_back")) return (n.includes("lower") || n.includes("forearm")) ? "arm_back_lower" : "arm_back_upper";
+    if (n.includes("arm_l")) {
+      const isLow = n.includes("lower") || n.includes("forearm");
+      if (facing === "side_left") return isLow ? "arm_front_lower" : "arm_front_upper";
+      return isLow ? "arm_back_lower" : "arm_back_upper";
+    }
+    if (n.includes("arm_r")) {
+      const isLow = n.includes("lower") || n.includes("forearm");
+      return isLow ? "arm_front_lower" : "arm_front_upper";
+    }
+    return "other";
+  }
+
+  function samplePiecewise(times, vals, t, duration, loop) {
+    const localT = loop ? ((t % duration) + duration) % duration : Math.min(t, duration);
+    for (let i = 0; i < times.length - 1; i++) {
+      if (localT >= times[i] && localT <= times[i + 1]) {
+        const span = Math.max(1e-6, times[i + 1] - times[i]);
+        const alpha = (localT - times[i]) / span;
+        return vals[i] + (vals[i + 1] - vals[i]) * alpha;
+      }
+    }
+    return vals[vals.length - 1] || 0;
+  }
+
+  function evalRigAnim(mode, t, role, facing = "side_right", charH = 400, isSkinnedMesh = false) {
+    if (!mode || mode === "pose") return { dx: 0, dy: 0, rot: 0 };
+    const dir = facing === "side_left" ? -1 : 1;
+    const hRef = Math.max(60, Number(charH) || 400);
+
+    if (mode === "idle") {
+      const times = [0, 0.3, 0.6, 0.9, 1.2];
+      const dur = 1.2;
+      const bob = -0.010 * hRef;
+      if (role === "root") {
+        return {
+          dx: 0,
+          dy: samplePiecewise(times, [0, bob * 0.5, bob, bob * 0.5, 0], t, dur, true),
+          rot: samplePiecewise(times, [0, 0.012 * dir, 0.02 * dir, 0.012 * dir, 0], t, dur, true),
+        };
+      }
+      if (role === "chest") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.02 * dir, -0.035 * dir, -0.02 * dir, 0], t, dur, true) };
+      if (role === "head") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.025 * dir, 0.045 * dir, 0.025 * dir, 0], t, dur, true) };
+      if (role === "arm_front_upper" || role === "arm_back_upper") {
+        const s = role.includes("front") ? 1 : -0.8;
+        return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.04 * s, 0.07 * s, 0.04 * s, 0], t, dur, true) };
+      }
+      if (role === "arm_front_lower" || role === "arm_back_lower") {
+        const vals = isSkinnedMesh
+          ? [-0.06 * dir, -0.12 * dir, -0.16 * dir, -0.10 * dir, -0.06 * dir]
+          : [-0.10 * dir, -0.18 * dir, -0.24 * dir, -0.16 * dir, -0.10 * dir];
+        return { dx: 0, dy: 0, rot: samplePiecewise(times, vals, t, dur, true) };
+      }
+      if (role === "cape") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.06 * dir, 0.11 * dir, 0.06 * dir, 0], t, dur, true) };
+      return { dx: 0, dy: 0, rot: 0 };
+    }
+
+    if (mode === "walk") {
+      const times = [0, 0.2, 0.4, 0.6, 0.8];
+      const dur = 0.8;
+      const bounce = -0.020 * hRef;
+      if (role === "root") {
+        return {
+          dx: 0,
+          dy: samplePiecewise(times, [bounce, 0, bounce, 0, bounce], t, dur, true),
+          rot: samplePiecewise(times, [0.04 * dir, 0.07 * dir, 0.04 * dir, 0.07 * dir, 0.04 * dir], t, dur, true),
+        };
+      }
+      if (role === "chest") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.03 * dir, -0.02 * dir, 0.03 * dir, -0.02 * dir, 0.03 * dir], t, dur, true) };
+      if (role === "head") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.03 * dir, 0.03 * dir, -0.03 * dir, 0.03 * dir, -0.03 * dir], t, dur, true) };
+      if (isSkinnedMesh) {
+        if (role === "leg_l_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.20 * dir, -0.04 * dir, -0.22 * dir, 0], t, dur, true) };
+        if (role === "leg_l_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.03 * dir, 0.12 * dir, 0.26 * dir, 0.04 * dir, 0.03 * dir], t, dur, true) };
+        if (role === "leg_r_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.04 * dir, -0.22 * dir, 0, 0.20 * dir, -0.04 * dir], t, dur, true) };
+        if (role === "leg_r_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.26 * dir, 0.04 * dir, 0.03 * dir, 0.12 * dir, 0.26 * dir], t, dur, true) };
+        if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.20 * dir, 0, 0.18 * dir, 0], t, dur, true) };
+        if (role === "arm_front_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.22 * dir, -0.40 * dir, -0.14 * dir, -0.06 * dir, -0.22 * dir], t, dur, true) };
+        if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.18 * dir, 0, -0.20 * dir, 0], t, dur, true) };
+        if (role === "arm_back_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.14 * dir, -0.06 * dir, -0.22 * dir, -0.40 * dir, -0.14 * dir], t, dur, true) };
+        if (role === "cape") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.08 * dir, 0.20 * dir, 0.10 * dir, 0.20 * dir, 0.08 * dir], t, dur, true) };
+        return { dx: 0, dy: 0, rot: 0 };
+      }
+      if (role === "leg_l_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.28 * dir, -0.06 * dir, -0.30 * dir, 0], t, dur, true) };
+      if (role === "leg_l_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.04 * dir, 0.18 * dir, 0.46 * dir, 0.06 * dir, 0.04 * dir], t, dur, true) };
+      if (role === "leg_r_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.06 * dir, -0.30 * dir, 0, 0.28 * dir, -0.06 * dir], t, dur, true) };
+      if (role === "leg_r_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.46 * dir, 0.06 * dir, 0.04 * dir, 0.18 * dir, 0.46 * dir], t, dur, true) };
+      if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.32 * dir, 0, 0.30 * dir, 0], t, dur, true) };
+      if (role === "arm_front_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.36 * dir, -0.68 * dir, -0.24 * dir, -0.10 * dir, -0.36 * dir], t, dur, true) };
+      if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.30 * dir, 0, -0.32 * dir, 0], t, dur, true) };
+      if (role === "arm_back_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.24 * dir, -0.10 * dir, -0.36 * dir, -0.68 * dir, -0.24 * dir], t, dur, true) };
+      if (role === "cape") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.14 * dir, 0.26 * dir, 0.16 * dir, 0.26 * dir, 0.14 * dir], t, dur, true) };
+      return { dx: 0, dy: 0, rot: 0 };
+    }
+
+    if (mode === "attack") {
+      const times = [0, 0.10, 0.18, 0.23, 0.29, 0.40, 0.64];
+      const dur = 0.64;
+      const cycT = ((t % 0.98) + 0.98) % 0.98;
+      const frontLegUp = facing === "side_left" ? "leg_l_upper" : "leg_r_upper";
+      const frontLegLow = facing === "side_left" ? "leg_l_lower" : "leg_r_lower";
+      const backLegUp = facing === "side_left" ? "leg_r_upper" : "leg_l_upper";
+      const backLegLow = facing === "side_left" ? "leg_r_lower" : "leg_l_lower";
+      if (isSkinnedMesh) {
+        if (role === "root") {
+          return {
+            dx: samplePiecewise(times, [0, -0.010 * hRef * dir, -0.020 * hRef * dir, 0.018 * hRef * dir, 0.042 * hRef * dir, 0.036 * hRef * dir, 0], cycT, dur, false),
+            dy: samplePiecewise(times, [0, 0.008 * hRef, 0.016 * hRef, 0.022 * hRef, 0.028 * hRef, 0.024 * hRef, 0], cycT, dur, false),
+            rot: samplePiecewise(times, [0, -0.05 * dir, -0.09 * dir, 0.05 * dir, 0.13 * dir, 0.10 * dir, 0], cycT, dur, false),
+          };
+        }
+        if (role === "chest") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.05 * dir, -0.10 * dir, 0.07 * dir, 0.15 * dir, 0.12 * dir, 0], cycT, dur, false) };
+        if (role === "head") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.04 * dir, 0.08 * dir, -0.04 * dir, -0.12 * dir, -0.10 * dir, 0], cycT, dur, false) };
+        if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.60 * dir, -1.25 * dir, -0.78 * dir, -0.28 * dir, -0.18 * dir, 0], cycT, dur, false) };
+        if (role === "arm_front_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.62 * dir, -0.78 * dir, -0.48 * dir, -0.04 * dir, -0.32 * dir, 0], cycT, dur, false) };
+        if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.12 * dir, -0.22 * dir, 0.15 * dir, 0.36 * dir, 0.30 * dir, 0], cycT, dur, false) };
+        if (role === "arm_back_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.36 * dir, -0.58 * dir, -0.24 * dir, -0.10 * dir, -0.30 * dir, 0], cycT, dur, false) };
+        if (role === frontLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.08 * dir, -0.14 * dir, -0.26 * dir, -0.34 * dir, -0.30 * dir, 0], cycT, dur, false) };
+        if (role === frontLegLow) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.14 * dir, 0.22 * dir, 0.26 * dir, 0.30 * dir, 0.28 * dir, 0], cycT, dur, false) };
+        if (role === backLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.08 * dir, 0.14 * dir, 0.18 * dir, 0.22 * dir, 0.20 * dir, 0], cycT, dur, false) };
+        if (role === backLegLow) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.10 * dir, 0.16 * dir, 0.10 * dir, 0.08 * dir, 0.10 * dir, 0], cycT, dur, false) };
+        if (role === "cape") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.05 * dir, -0.10 * dir, 0.18 * dir, 0.34 * dir, 0.28 * dir, 0], cycT, dur, false) };
+        return { dx: 0, dy: 0, rot: 0 };
+      }
+      if (role === "root") {
+        return {
+          dx: samplePiecewise(times, [0, -0.014 * hRef * dir, -0.028 * hRef * dir, 0.024 * hRef * dir, 0.060 * hRef * dir, 0.052 * hRef * dir, 0], cycT, dur, false),
+          dy: samplePiecewise(times, [0, 0.012 * hRef, 0.024 * hRef, 0.032 * hRef, 0.044 * hRef, 0.038 * hRef, 0], cycT, dur, false),
+          rot: samplePiecewise(times, [0, -0.06 * dir, -0.12 * dir, 0.07 * dir, 0.17 * dir, 0.14 * dir, 0], cycT, dur, false),
+        };
+      }
+      if (role === "chest") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.06 * dir, -0.12 * dir, 0.09 * dir, 0.18 * dir, 0.15 * dir, 0], cycT, dur, false) };
+      if (role === "head") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.05 * dir, 0.10 * dir, -0.05 * dir, -0.15 * dir, -0.12 * dir, 0], cycT, dur, false) };
+      if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -1.15 * dir, -2.85 * dir, -1.80 * dir, -1.05 * dir, -0.50 * dir, 0], cycT, dur, false) };
+      if (role === "arm_front_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -1.15 * dir, -1.10 * dir, -0.82 * dir, -0.05 * dir, -0.56 * dir, 0], cycT, dur, false) };
+      if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.25 * dir, -0.45 * dir, 0.25 * dir, 0.68 * dir, 0.56 * dir, 0], cycT, dur, false) };
+      if (role === "arm_back_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.70 * dir, -1.05 * dir, -0.45 * dir, -0.20 * dir, -0.55 * dir, 0], cycT, dur, false) };
+      if (role === frontLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.14 * dir, -0.24 * dir, -0.44 * dir, -0.56 * dir, -0.50 * dir, 0], cycT, dur, false) };
+      if (role === frontLegLow) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.22 * dir, 0.36 * dir, 0.42 * dir, 0.48 * dir, 0.44 * dir, 0], cycT, dur, false) };
+      if (role === backLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.12 * dir, 0.20 * dir, 0.25 * dir, 0.30 * dir, 0.28 * dir, 0], cycT, dur, false) };
+      if (role === backLegLow) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.16 * dir, 0.26 * dir, 0.14 * dir, 0.10 * dir, 0.12 * dir, 0], cycT, dur, false) };
+      if (role === "cape") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.08 * dir, -0.15 * dir, 0.28 * dir, 0.54 * dir, 0.44 * dir, 0], cycT, dur, false) };
+      return { dx: 0, dy: 0, rot: 0 };
+    }
+    return { dx: 0, dy: 0, rot: 0 };
+  }
+
+  function mulMat2D(m1, m2) {
+    return [
+      m1[0] * m2[0] + m1[2] * m2[1],
+      m1[1] * m2[0] + m1[3] * m2[1],
+      m1[0] * m2[2] + m1[2] * m2[3],
+      m1[1] * m2[2] + m1[3] * m2[3],
+      m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+      m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+    ];
+  }
+
+  function applyMat2D(m, x, y) {
+    return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+  }
+
+  function computeRigTransforms(items, animMode, t, facing, testRots, charH = 400, isSkinnedMesh = false) {
+    const byId = new Map(items.map((x) => [x.id, x]));
+    const childrenMap = new Map();
+    const roots = [];
+    items.forEach((it) => {
+      if (it.parent_id && byId.has(it.parent_id) && it.parent_id !== it.id) {
+        if (!childrenMap.has(it.parent_id)) childrenMap.set(it.parent_id, []);
+        childrenMap.get(it.parent_id).push(it);
+      } else {
+        roots.push(it);
+      }
+    });
+
+    const result = new Map();
+    const visited = new Set();
+
+    function visit(item, parentM, parentPos, isRootNode) {
+      if (visited.has(item.id)) return;
+      visited.add(item.id);
+      const role = classifyRigRole(item.name || item.id, isRootNode, facing);
+      const anim = evalRigAnim(animMode, t, role, facing, charH, isSkinnedMesh);
+      const manualRad = (((testRots && testRots[item.id]) || 0) * Math.PI) / 180;
+      const rot = anim.rot + manualRad;
+      const cos = Math.cos(rot), sin = Math.sin(rot);
+      const dx = isRootNode ? anim.dx : 0;
+      const dy = isRootNode ? anim.dy : 0;
+      const relX = Number(item.pos_x || 0) - parentPos[0] + dx;
+      const relY = Number(item.pos_y || 0) - parentPos[1] + dy;
+      const localM = [cos, sin, -sin, cos, relX, relY];
+      const M = parentM ? mulMat2D(parentM, localM) : localM;
+      const restInv = [1, 0, 0, 1, -Number(item.pos_x || 0), -Number(item.pos_y || 0)];
+      const S = mulMat2D(M, restInv);
+      result.set(item.id, { M, S, worldPos: [M[4], M[5]], role });
+
+      (childrenMap.get(item.id) || []).forEach((ch) => {
+        visit(ch, M, [Number(item.pos_x || 0), Number(item.pos_y || 0)], false);
+      });
+    }
+
+    roots.forEach((r) => visit(r, null, [0, 0], true));
+    items.forEach((it) => {
+      if (!visited.has(it.id)) visit(it, null, [0, 0], true);
+    });
+    return result;
+  }
+
+  function getRigViewport(rig, canvas) {
+    if (state.rigEditor.dragging && state.rigEditor.dragViewport) {
+      return state.rigEditor.dragViewport;
+    }
+    const sw = (rig && rig.sheet_size && rig.sheet_size[0]) || 1024;
+    const sh = (rig && rig.sheet_size && rig.sheet_size[1]) || 1024;
+    let minX = 0, minY = 0, maxX = sw, maxY = sh;
+    const activeMode = getActiveRigMode(rig);
+
+    if (activeMode === "skinned_mesh" && rig && rig.skinned_mesh) {
+      const bb = rig.skinned_mesh.sheet_bbox;
+      if (bb && bb.length === 4 && bb[2] > 0 && bb[3] > 0) {
+        [minX, minY] = [bb[0], bb[1]];
+        maxX = bb[0] + bb[2];
+        maxY = bb[1] + bb[3];
+      }
+    } else if (rig && rig.parts && rig.parts.length > 0) {
+      minX = Infinity; minY = Infinity; maxX = -Infinity; maxY = -Infinity;
+      rig.parts.forEach((pt) => {
+        const lx = Number(pt.pos_x || 0) - Number(pt.pivot_x || 0);
+        const ty = Number(pt.pos_y || 0) - Number(pt.pivot_y || 0);
+        const rw = Number(pt.width || 0);
+        const bh = Number(pt.height || 0);
+        if (lx < minX) minX = lx;
+        if (ty < minY) minY = ty;
+        if (lx + rw > maxX) maxX = lx + rw;
+        if (ty + bh > maxY) maxY = ty + bh;
+      });
+      if (!isFinite(minX) || maxX <= minX || maxY <= minY) {
+        minX = 0; minY = 0; maxX = sw; maxY = sh;
+      }
+    }
+
+    const contentW = Math.max(32, maxX - minX);
+    const contentH = Math.max(32, maxY - minY);
+    const baseScale = Math.min((canvas.width - 32) / (contentW * 1.24), (canvas.height - 32) / (contentH * 1.24));
+    const scale = baseScale * (state.rigEditor.zoom || 1.0);
+    const ox = canvas.width / 2 - ((minX + maxX) / 2) * scale + (state.rigEditor.panX || 0);
+    const oy = canvas.height / 2 - ((minY + maxY) / 2) * scale + (state.rigEditor.panY || 0);
+    return { sw, sh, scale, ox, oy, contentH };
+  }
+
+  function syncRigRotSlider() {
+    const slider = $("rigRotSlider");
+    const valEl = $("rigRotVal");
+    if (!slider || !valEl) return;
+    const deg = state.rigEditor.selectedId ? (state.rigEditor.testRotations[state.rigEditor.selectedId] || 0) : 0;
+    slider.value = String(deg);
+    valEl.textContent = `${deg}°`;
+  }
+
+  function drawBoneGizmo(ctx, x0, y0, x1, y1, selected) {
+    const dx = x1 - x0, dy = y1 - y0;
+    const len = Math.hypot(dx, dy);
+    if (len < 2) return;
+    const nx = -dy / len, ny = dx / len;
+    const halfW = Math.min(6.5, Math.max(3.2, len * 0.12));
+    const midX = x0 + dx * 0.18, midY = y0 + dy * 0.18;
+
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(midX + nx * halfW, midY + ny * halfW);
+    ctx.lineTo(x1, y1);
+    ctx.lineTo(midX - nx * halfW, midY - ny * halfW);
+    ctx.closePath();
+    ctx.fillStyle = selected ? "rgba(76, 194, 255, 0.34)" : "rgba(52, 211, 153, 0.24)";
+    ctx.fill();
+    ctx.strokeStyle = selected ? "#4cc2ff" : "rgba(52, 211, 153, 0.9)";
+    ctx.lineWidth = selected ? 2 : 1.4;
+    ctx.stroke();
+  }
+
+  function weightHeatColor(w) {
+    if (w >= 0.65) return `rgba(248, 113, 113, ${0.45 + w * 0.45})`;
+    if (w >= 0.30) return `rgba(251, 191, 36, ${0.4 + w * 0.45})`;
+    return `rgba(56, 189, 248, ${0.25 + w * 0.5})`;
+  }
+
+  async function refreshRigPartsPrompt(copyToClipboard = false) {
+    if (!$("rigPromptOutput")) return;
+    const facingVal = $("rigFacing") ? $("rigFacing").value : "side_right";
+    const cameraView = facingVal === "front" ? "front_facing" : facingVal;
+    const data = await api("/api/prompts/character", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        character_desc: $("rigPromptDesc") ? $("rigPromptDesc").value : "",
+        art_style: $("rigPromptStyle") ? $("rigPromptStyle").value : "match_ref",
+        camera_view: cameraView,
+        backdrop_key: $("rigPromptBackdrop") ? $("rigPromptBackdrop").value : "green",
+        mode: "parts_sheet",
+        rig_preset: $("rigPromptPreset") ? $("rigPromptPreset").value : "standard_8",
+        use_reference: $("rigPromptUseRef") ? $("rigPromptUseRef").checked : true,
+        include_weapon: $("rigPromptIncludeWeapon") ? $("rigPromptIncludeWeapon").checked : false,
+      }),
+    });
+    $("rigPromptOutput").value = data.banana_prompt || "";
+    if (copyToClipboard && $("rigPromptOutput").value) {
+      try {
+        await navigator.clipboard.writeText($("rigPromptOutput").value);
+      } catch {
+        $("rigPromptOutput").select();
+        document.execCommand("copy");
+      }
+      toast("已生成并复制 Google 拆件提示词！直接附带参考图发给 Google 即可");
+    }
+  }
+
+  function updateRigDownloadRefLink() {
+    const btn = $("btnRigDownloadRef");
+    if (!btn) return;
+    const p = state.currentProject;
+    let rel = "";
+    if (p) {
+      if (p.rig && (p.rig.skinned_mesh || (p.rig.parts && p.rig.parts.length))) {
+        rel = "rig/parts_sheet.png";
+      } else if (p.raw_reference) {
+        rel = p.raw_reference;
+      } else if (p.preprocessed_reference) {
+        rel = p.preprocessed_reference;
+      }
+    }
+    if (p && rel) {
+      btn.href = fileUrl(p.id, rel);
+      btn.classList.remove("disabled");
+    } else {
+      btn.removeAttribute("href");
+      btn.classList.add("disabled");
+    }
+  }
+
+  function renderRigPresets() {
+    const sel = $("rigPresetSelect");
+    const btnLoad = $("btnRigLoadPreset");
+    const btnSave = $("btnRigSavePreset");
+    const btnOver = $("btnRigOverwritePreset");
+    const btnDel = $("btnRigDeletePreset");
+    if (!sel) return;
+
+    const p = state.currentProject;
+    const rig = p && p.rig ? p.rig : null;
+    const presets = (rig && Array.isArray(rig.presets)) ? rig.presets : [];
+    const hasRig = Boolean(rig && ((rig.parts && rig.parts.length > 0) || rig.skinned_mesh));
+
+    sel.innerHTML = "";
+    if (presets.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "（暂无已保存方案）";
+      sel.appendChild(opt);
+      state.rigEditor.selectedPresetId = "";
+    } else {
+      const validIds = new Set(presets.map((pr) => pr.id));
+      if (!state.rigEditor.selectedPresetId || !validIds.has(state.rigEditor.selectedPresetId)) {
+        state.rigEditor.selectedPresetId = presets[presets.length - 1].id;
+      }
+      presets.forEach((pr) => {
+        const opt = document.createElement("option");
+        opt.value = pr.id;
+        const countStr = pr.rig_mode === "skinned_mesh" ? `${(pr.bones || []).length}骨` : `${(pr.parts || []).length}件`;
+        opt.textContent = `${pr.name} (${countStr})`;
+        if (pr.id === state.rigEditor.selectedPresetId) opt.selected = true;
+        sel.appendChild(opt);
+      });
+    }
+
+    const hasPreset = presets.length > 0 && Boolean(state.rigEditor.selectedPresetId);
+    if (btnSave) btnSave.disabled = !hasRig;
+    if (btnLoad) btnLoad.disabled = !hasPreset;
+    if (btnOver) btnOver.disabled = !hasPreset || !hasRig;
+    if (btnDel) btnDel.disabled = !hasPreset;
+  }
+
   function renderRigEditor() {
+    updateRigDownloadRefLink();
+    renderRigPresets();
     const p = state.currentProject;
     const rig = p && p.rig ? p.rig : null;
     const listEl = $("rigPartsList");
-    if (!rig || !rig.parts || rig.parts.length === 0) {
-      listEl.innerHTML = `<p class="hint">请先在左侧上传 Banana 3 生成的拆件平铺图，点击「自动切片拆件」。</p>`;
+    const badge = $("rigStatsBadge");
+    const quickBar = $("rigQuickActions");
+    const btnMeshMode = $("rigModeSwitchMesh");
+    const btnPartsMode = $("rigModeSwitchParts");
+
+    if (!rig || ((!rig.parts || rig.parts.length === 0) && !rig.skinned_mesh)) {
+      if (badge) badge.textContent = "未生成";
+      if (quickBar) quickBar.innerHTML = "";
+      listEl.innerHTML = `<p class="hint">请先在左侧上传拆件平铺图或直接点击「用当前立绘生成」，推荐使用「单图软蒙皮网格」或「平铺图连通域切片」。</p>`;
       drawRigCanvas();
       return;
     }
 
-    rig.parts.forEach((pt) => {
-      const key = `${p.id}:${pt.file}`;
-      if (!state.rigEditor.partImgs.has(key)) {
-        const img = new Image();
-        img.onload = () => drawRigCanvas();
-        img.src = fileUrl(p.id, pt.rel_path);
-        state.rigEditor.partImgs.set(key, img);
-      }
-    });
-    if (!state.rigEditor.selectedId) state.rigEditor.selectedId = rig.parts[0].id;
+    const activeMode = getActiveRigMode(rig);
+    const hasParts = Boolean(rig.parts && rig.parts.length > 0);
+    const hasMesh = Boolean(rig.skinned_mesh && rig.skinned_mesh.vertices);
+
+    if (btnMeshMode) {
+      btnMeshMode.disabled = !hasMesh;
+      btnMeshMode.classList.toggle("btn-primary", activeMode === "skinned_mesh");
+      btnMeshMode.classList.toggle("btn-outline", activeMode !== "skinned_mesh");
+    }
+    if (btnPartsMode) {
+      btnPartsMode.disabled = !hasParts;
+      btnPartsMode.classList.toggle("btn-primary", activeMode === "parts");
+      btnPartsMode.classList.toggle("btn-outline", activeMode !== "parts");
+    }
+    if ($("rigExplodeWrap")) $("rigExplodeWrap").classList.toggle("hidden", activeMode !== "parts");
+    if ($("rigMeshOverlayWrap")) $("rigMeshOverlayWrap").classList.toggle("hidden", activeMode !== "skinned_mesh");
+    if ($("rigWeightOverlayWrap")) $("rigWeightOverlayWrap").classList.toggle("hidden", activeMode !== "skinned_mesh");
+    if ($("rigFacing") && rig.facing) {
+      $("rigFacing").value = rig.facing;
+    }
 
     listEl.innerHTML = "";
-    rig.parts.forEach((pt) => {
-      const row = document.createElement("div");
-      row.className = `rig-part-row ${state.rigEditor.selectedId === pt.id ? "active" : ""}`;
-      row.onclick = () => { state.rigEditor.selectedId = pt.id; renderRigEditor(); };
 
-      const thumb = document.createElement("img");
-      thumb.className = "rig-part-thumb checkerboard";
-      thumb.src = fileUrl(p.id, pt.rel_path);
+    if (activeMode === "skinned_mesh") {
+      const sm = rig.skinned_mesh;
+      const bones = sm.bones || [];
+      if (badge) badge.textContent = `软蒙皮 · ${sm.vertices.length}点 / ${sm.triangles.length}面 / ${bones.length}骨`;
 
-      const nameInp = document.createElement("input");
-      nameInp.type = "text";
-      nameInp.value = pt.name;
-      nameInp.onchange = (e) => { pt.name = e.target.value.trim() || pt.id; drawRigCanvas(); };
+      const meshKey = `${p.id}:${sm.rel_path}:${sm.width}x${sm.height}`;
+      if (state.rigEditor.meshImgKey !== meshKey || !state.rigEditor.meshImg) {
+        const img = new Image();
+        img.onload = () => drawRigCanvas();
+        img.src = fileUrl(p.id, sm.rel_path);
+        state.rigEditor.meshImg = img;
+        state.rigEditor.meshImgKey = meshKey;
+      }
 
-      const parentSel = document.createElement("select");
-      parentSel.innerHTML = `<option value="">(根骨骼)</option>`;
-      rig.parts.forEach((cand) => {
-        if (cand.id === pt.id) return;
-        const opt = document.createElement("option");
-        opt.value = cand.id;
-        opt.textContent = `父: ${cand.name}`;
-        if (pt.parent_id === cand.id) opt.selected = true;
-        parentSel.appendChild(opt);
+      if (!state.rigEditor.selectedId || !bones.some((b) => b.id === state.rigEditor.selectedId)) {
+        state.rigEditor.selectedId = bones[0] ? bones[0].id : null;
+        state.rigEditor.selectedKind = "bone";
+      }
+
+      if (quickBar) {
+        quickBar.innerHTML = `
+          <button id="btnRigAddBone" class="btn btn-sm btn-outline">+ 添加骨骼</button>
+          <button id="btnRigDelBone" class="btn btn-sm btn-ghost">删除选中骨骼</button>
+          <button id="btnRigRecomputeWeights" class="btn btn-sm btn-primary">重算网格权重</button>
+        `;
+        $("btnRigAddBone").onclick = () => addSkinnedBone();
+        $("btnRigDelBone").onclick = () => deleteSelectedSkinnedBone();
+        $("btnRigRecomputeWeights").onclick = () => recomputeActiveMeshWeights();
+      }
+
+      bones.forEach((b) => {
+        const row = document.createElement("div");
+        row.className = `rig-bone-row ${state.rigEditor.selectedId === b.id ? "active" : ""}`;
+        row.onclick = () => {
+          state.rigEditor.selectedId = b.id;
+          state.rigEditor.selectedKind = "bone";
+          renderRigEditor();
+        };
+
+        const nameInp = document.createElement("input");
+        nameInp.type = "text";
+        nameInp.value = b.name;
+        nameInp.onclick = (e) => e.stopPropagation();
+        nameInp.onchange = (e) => {
+          b.name = e.target.value.trim() || b.id;
+          drawRigCanvas();
+        };
+
+        const parentSel = document.createElement("select");
+        parentSel.innerHTML = `<option value="">(根骨骼)</option>`;
+        parentSel.onclick = (e) => e.stopPropagation();
+        bones.forEach((cand) => {
+          if (cand.id === b.id) return;
+          const opt = document.createElement("option");
+          opt.value = cand.id;
+          opt.textContent = `父: ${cand.name}`;
+          if (b.parent_id === cand.id) opt.selected = true;
+          parentSel.appendChild(opt);
+        });
+        parentSel.onchange = (e) => {
+          b.parent_id = e.target.value;
+          drawRigCanvas();
+        };
+
+        const infCnt = (b.weights || []).filter((w) => w > 0.05).length;
+        const statSpan = document.createElement("span");
+        statSpan.className = "hint";
+        statSpan.style.margin = "0";
+        statSpan.textContent = `${infCnt} 顶点`;
+
+        row.appendChild(nameInp);
+        row.appendChild(parentSel);
+        row.appendChild(statSpan);
+        listEl.appendChild(row);
       });
-      parentSel.onchange = (e) => { pt.parent_id = e.target.value; drawRigCanvas(); };
+    } else {
+      const parts = rig.parts || [];
+      if (badge) badge.textContent = `刚体拆件 · ${parts.length} 个部件`;
 
-      const zInp = document.createElement("input");
-      zInp.type = "number";
-      zInp.title = "Z 层级";
-      zInp.value = pt.z_index || 0;
-      zInp.onchange = (e) => { pt.z_index = Number(e.target.value) || 0; drawRigCanvas(); };
+      parts.forEach((pt) => {
+        const key = `${p.id}:${pt.file}`;
+        if (!state.rigEditor.partImgs.has(key)) {
+          const img = new Image();
+          img.onload = () => drawRigCanvas();
+          img.src = fileUrl(p.id, pt.rel_path);
+          state.rigEditor.partImgs.set(key, img);
+        }
+      });
 
-      row.appendChild(thumb);
-      row.appendChild(nameInp);
-      row.appendChild(parentSel);
-      row.appendChild(zInp);
-      listEl.appendChild(row);
-    });
+      if (!state.rigEditor.selectedId || !parts.some((pt) => pt.id === state.rigEditor.selectedId)) {
+        state.rigEditor.selectedId = parts[0] ? parts[0].id : null;
+        state.rigEditor.selectedKind = "part";
+      }
+
+      if (quickBar) {
+        quickBar.innerHTML = `
+          <button id="btnRigAutoAssemble" class="btn btn-sm btn-primary">自动拼装站姿</button>
+          <button id="btnRigPresetSideRight" class="btn btn-sm btn-outline">套用侧面层级</button>
+          <button id="btnRigPresetFront" class="btn btn-sm btn-outline">套用正面层级</button>
+        `;
+        $("btnRigAutoAssemble").onclick = () => autoAssembleRigParts();
+        $("btnRigPresetSideRight").onclick = () => applyRigHierarchyPreset("side_right");
+        $("btnRigPresetFront").onclick = () => applyRigHierarchyPreset("front");
+      }
+
+      parts.forEach((pt) => {
+        const row = document.createElement("div");
+        row.className = `rig-part-row ${state.rigEditor.selectedId === pt.id ? "active" : ""}`;
+        row.onclick = () => {
+          state.rigEditor.selectedId = pt.id;
+          state.rigEditor.selectedKind = "part";
+          renderRigEditor();
+        };
+
+        const thumb = document.createElement("img");
+        thumb.className = "rig-part-thumb checkerboard";
+        thumb.src = fileUrl(p.id, pt.rel_path);
+
+        const nameInp = document.createElement("input");
+        nameInp.type = "text";
+        nameInp.value = pt.name;
+        nameInp.onclick = (e) => e.stopPropagation();
+        nameInp.onchange = (e) => {
+          pt.name = e.target.value.trim() || pt.id;
+          drawRigCanvas();
+        };
+
+        const parentSel = document.createElement("select");
+        parentSel.innerHTML = `<option value="">(根骨骼)</option>`;
+        parentSel.onclick = (e) => e.stopPropagation();
+        parts.forEach((cand) => {
+          if (cand.id === pt.id) return;
+          const opt = document.createElement("option");
+          opt.value = cand.id;
+          opt.textContent = `父: ${cand.name}`;
+          if (pt.parent_id === cand.id) opt.selected = true;
+          parentSel.appendChild(opt);
+        });
+        parentSel.onchange = (e) => {
+          pt.parent_id = e.target.value;
+          drawRigCanvas();
+        };
+
+        const zInp = document.createElement("input");
+        zInp.type = "number";
+        zInp.title = "Z 层级";
+        zInp.value = pt.z_index || 0;
+        zInp.onclick = (e) => e.stopPropagation();
+        zInp.onchange = (e) => {
+          pt.z_index = Number(e.target.value) || 0;
+          drawRigCanvas();
+        };
+
+        const rotInp = document.createElement("input");
+        rotInp.type = "number";
+        rotInp.step = "1";
+        rotInp.min = "-180";
+        rotInp.max = "180";
+        rotInp.title = "静止基准角 (°)，校正歪斜腿/臂原画";
+        rotInp.value = Number(pt.rest_rot_deg || 0);
+        rotInp.onclick = (e) => e.stopPropagation();
+        rotInp.onchange = (e) => {
+          pt.rest_rot_deg = Number(e.target.value) || 0;
+          drawRigCanvas();
+        };
+
+        const maskBtn = document.createElement("button");
+        maskBtn.className = "btn btn-sm btn-outline";
+        maskBtn.textContent = "修遮罩";
+        maskBtn.onclick = (e) => {
+          e.stopPropagation();
+          state.rigEditor.selectedId = pt.id;
+          state.rigEditor.selectedKind = "part";
+          openRigPartMaskEditor(pt.id);
+          renderRigEditor();
+        };
+
+        row.appendChild(thumb);
+        row.appendChild(nameInp);
+        row.appendChild(parentSel);
+        row.appendChild(zInp);
+        row.appendChild(rotInp);
+        row.appendChild(maskBtn);
+        listEl.appendChild(row);
+      });
+    }
+
+    syncRigRotSlider();
     drawRigCanvas();
+  }
+
+  function autoAssembleRigParts() {
+    const rig = state.currentProject && state.currentProject.rig;
+    if (!rig || !rig.parts || rig.parts.length === 0) return;
+    if (!window.confirm("确定按默认规则重排全部部件位置与层级吗？（建议先点「另存新方案」备份当前调整）")) {
+      return;
+    }
+    const facing = rig.facing || ($("rigFacing") ? $("rigFacing").value : "side_right");
+    rig.facing = facing;
+    const dir = facing === "side_left" ? -1 : 1;
+    const sw = (rig.sheet_size && rig.sheet_size[0]) || 1024;
+    const sh = (rig.sheet_size && rig.sheet_size[1]) || 1024;
+
+    const torso = rig.parts.find((x) => x.name.includes("torso") || x.name.includes("pelvis")) || rig.parts[0];
+    torso.parent_id = "";
+    torso.z_index = 2;
+    torso.pivot_x = Math.round((torso.width * 0.5) * 10) / 10;
+    torso.pivot_y = Math.round((torso.height * 0.5) * 10) / 10;
+    torso.pos_x = Math.round((sw * 0.5) * 10) / 10;
+    torso.pos_y = Math.round((sh * 0.5) * 10) / 10;
+
+    const tx = torso.pos_x, ty = torso.pos_y, tw = torso.width, th = torso.height;
+    const neckY = ty - th * 0.46;
+    const shY = ty - th * 0.34;
+    const hipY = ty + th * 0.44;
+    const findByName = (key) => rig.parts.find((x) => x.name === key || x.name.includes(key));
+
+    rig.parts.forEach((pt) => {
+      if (pt.id === torso.id) return;
+      const nm = pt.name;
+      if (nm.includes("head")) {
+        pt.parent_id = torso.id;
+        pt.z_index = 4;
+        pt.pivot_x = Math.round((pt.width * 0.5) * 10) / 10;
+        pt.pivot_y = Math.round((pt.height * 0.88) * 10) / 10;
+        pt.pos_x = Math.round(tx * 10) / 10;
+        pt.pos_y = Math.round((neckY + 6) * 10) / 10;
+      } else if (nm.includes("cape") || nm.includes("cloak")) {
+        pt.parent_id = torso.id;
+        pt.z_index = 0;
+        pt.pivot_x = Math.round((pt.width * (facing === "side_left" ? 0.15 : 0.85)) * 10) / 10;
+        pt.pivot_y = Math.round(Math.min(18, pt.height * 0.12) * 10) / 10;
+        pt.pos_x = Math.round((tx - dir * tw * 0.30) * 10) / 10;
+        pt.pos_y = Math.round(shY * 10) / 10;
+      } else if (nm.includes("leg_l") && !nm.includes("lower")) {
+        pt.parent_id = torso.id;
+        pt.z_index = facing === "side_left" ? 3 : 1;
+        pt.pivot_x = Math.round((pt.width * 0.5) * 10) / 10;
+        pt.pivot_y = Math.round(Math.min(16, pt.height * 0.12) * 10) / 10;
+        pt.pos_x = Math.round((tx - tw * 0.24) * 10) / 10;
+        pt.pos_y = Math.round(hipY * 10) / 10;
+      } else if (nm.includes("leg_r") && !nm.includes("lower")) {
+        pt.parent_id = torso.id;
+        pt.z_index = facing === "side_right" ? 3 : 1;
+        pt.pivot_x = Math.round((pt.width * 0.5) * 10) / 10;
+        pt.pivot_y = Math.round(Math.min(16, pt.height * 0.12) * 10) / 10;
+        pt.pos_x = Math.round((tx + tw * 0.24) * 10) / 10;
+        pt.pos_y = Math.round(hipY * 10) / 10;
+      } else if (nm.includes("arm_front") && !nm.includes("lower")) {
+        pt.parent_id = torso.id;
+        pt.z_index = 5;
+        pt.pivot_x = Math.round((pt.width * 0.5) * 10) / 10;
+        pt.pivot_y = Math.round(Math.min(18, pt.height * 0.20) * 10) / 10;
+        pt.pos_x = Math.round((tx - dir * tw * 0.28) * 10) / 10;
+        pt.pos_y = Math.round(shY * 10) / 10;
+      } else if (nm.includes("arm_back") && !nm.includes("lower")) {
+        pt.parent_id = torso.id;
+        pt.z_index = 1;
+        pt.pivot_x = Math.round((pt.width * 0.5) * 10) / 10;
+        pt.pivot_y = Math.round(Math.min(18, pt.height * 0.20) * 10) / 10;
+        pt.pos_x = Math.round((tx + dir * tw * 0.36) * 10) / 10;
+        pt.pos_y = Math.round(shY * 10) / 10;
+      } else if (nm === "arm_l") {
+        pt.parent_id = torso.id;
+        pt.z_index = facing === "side_right" ? 1 : 5;
+        pt.pivot_x = Math.round((pt.width * 0.5) * 10) / 10;
+        pt.pivot_y = Math.round(Math.min(18, pt.height * 0.20) * 10) / 10;
+        pt.pos_x = Math.round((tx - tw * 0.40) * 10) / 10;
+        pt.pos_y = Math.round(shY * 10) / 10;
+      } else if (nm === "arm_r") {
+        pt.parent_id = torso.id;
+        pt.z_index = facing === "side_left" ? 1 : 5;
+        pt.pivot_x = Math.round((pt.width * 0.5) * 10) / 10;
+        pt.pivot_y = Math.round(Math.min(18, pt.height * 0.20) * 10) / 10;
+        pt.pos_x = Math.round((tx + tw * 0.40) * 10) / 10;
+        pt.pos_y = Math.round(shY * 10) / 10;
+      }
+    });
+
+    // Attach forearms/lower arms and shins/boots after upper segments are placed
+    rig.parts.forEach((pt) => {
+      if (!pt.name.endsWith("_lower")) return;
+      const upName = pt.name.slice(0, -6) + "_upper";
+      const up = findByName(upName);
+      if (up) {
+        pt.parent_id = up.id;
+        pt.z_index = pt.name.includes("arm_front") ? 6 : (up.z_index || 1);
+        pt.pivot_x = Math.round((pt.width * 0.5) * 10) / 10;
+        pt.pivot_y = Math.round(Math.min(20, pt.height * 0.16) * 10) / 10;
+        pt.pos_x = up.pos_x;
+        pt.pos_y = Math.round((up.pos_y + (up.height - up.pivot_y) * 0.82) * 10) / 10;
+      }
+    });
+
+    const frontHand = findByName("arm_front_lower") || findByName("arm_front") || findByName(facing === "side_left" ? "arm_l" : "arm_r") || torso;
+    const weaponPart = findByName("weapon");
+    if (weaponPart && frontHand) {
+      weaponPart.parent_id = frontHand.id;
+      weaponPart.z_index = 7;
+      weaponPart.pivot_x = Math.round((weaponPart.width * 0.25) * 10) / 10;
+      weaponPart.pivot_y = Math.round((weaponPart.height * 0.75) * 10) / 10;
+      weaponPart.pos_x = frontHand.pos_x;
+      weaponPart.pos_y = Math.round((frontHand.pos_y + (frontHand.height - frontHand.pivot_y) * 0.8) * 10) / 10;
+    }
+
+    if (Array.isArray(rig.slots)) {
+      const wpnSlot = rig.slots.find((s) => s.name === "weapon_slot");
+      if (wpnSlot && frontHand) {
+        wpnSlot.parent_id = frontHand.id;
+        wpnSlot.pos_x = frontHand.pos_x;
+        wpnSlot.pos_y = Math.round((frontHand.pos_y + (frontHand.height - frontHand.pivot_y) * 0.82) * 10) / 10;
+      }
+      const flSlot = rig.slots.find((s) => s.name === "flask_slot");
+      if (flSlot) {
+        flSlot.parent_id = torso.id;
+        flSlot.pos_x = Math.round((tx - dir * tw * 0.22) * 10) / 10;
+        flSlot.pos_y = Math.round((ty + th * 0.12) * 10) / 10;
+      }
+    }
+
+    state.rigEditor.zoom = 1.0;
+    state.rigEditor.panX = 0;
+    state.rigEditor.panY = 0;
+    renderRigEditor();
+    toast("已按部件名自动拼装站姿，可继续微调位置和红点 Pivot");
+  }
+
+  function applyRigHierarchyPreset(presetFacing) {
+    const rig = state.currentProject && state.currentProject.rig;
+    if (!rig || !rig.parts || rig.parts.length === 0) return;
+    if (!window.confirm("确定套用默认层级与 Z 序覆盖当前配置吗？")) {
+      return;
+    }
+    rig.facing = presetFacing;
+    if ($("rigFacing")) $("rigFacing").value = presetFacing;
+    const root = rig.parts.find((x) => x.name.includes("torso") || x.name.includes("pelvis")) || rig.parts[0];
+    const zMapSide = { cape_back: 0, leg_l: 1, torso: 2, leg_r: 3, head: 4, arm_front: 5, arm_r: 5, arm_l: 1 };
+    const zMapFront = { cape_back: 0, leg_l: 1, leg_r: 1, torso: 2, head: 4, arm_l: 5, arm_r: 5 };
+    const zMap = presetFacing === "front" ? zMapFront : zMapSide;
+
+    rig.parts.forEach((pt) => {
+      if (pt.id === root.id) pt.parent_id = "";
+      else if (!pt.parent_id) pt.parent_id = root.id;
+      for (const [k, zv] of Object.entries(zMap)) {
+        if (pt.name.includes(k)) {
+          pt.z_index = zv;
+          break;
+        }
+      }
+    });
+    renderRigEditor();
+    toast(`已套用${presetFacing === "front" ? "正面" : "侧面"}层级与 Z 序`);
+  }
+
+  function addSkinnedBone() {
+    const rig = state.currentProject && state.currentProject.rig;
+    if (!rig || !rig.skinned_mesh) return;
+    const bones = rig.skinned_mesh.bones || [];
+    const par = bones.find((b) => b.id === state.rigEditor.selectedId) || bones[0];
+    const idx = bones.length + 1;
+    const newId = `bone_custom_${Date.now().toString().slice(-4)}`;
+    const px = par ? Number(par.tip_x || par.pos_x) : 200;
+    const py = par ? Number(par.tip_y || par.pos_y) : 200;
+    const nb = {
+      id: newId,
+      name: `custom_${idx}`,
+      parent_id: par ? par.id : "",
+      pos_x: Math.round(px * 10) / 10,
+      pos_y: Math.round(py * 10) / 10,
+      tip_x: Math.round((px + 28) * 10) / 10,
+      tip_y: Math.round((py + 18) * 10) / 10,
+      weights: new Array((rig.skinned_mesh.vertices || []).length).fill(0),
+    };
+    bones.push(nb);
+    state.rigEditor.selectedId = newId;
+    state.rigEditor.selectedKind = "bone";
+    renderRigEditor();
+    recomputeActiveMeshWeights();
+  }
+
+  function deleteSelectedSkinnedBone() {
+    const rig = state.currentProject && state.currentProject.rig;
+    if (!rig || !rig.skinned_mesh) return;
+    const bones = rig.skinned_mesh.bones || [];
+    if (bones.length <= 1) {
+      toast("至少保留一根根骨骼", true);
+      return;
+    }
+    const sel = state.rigEditor.selectedId;
+    const idx = bones.findIndex((b) => b.id === sel);
+    if (idx < 0) return;
+    const removed = bones[idx];
+    if (!removed.parent_id) {
+      toast("不能直接删除根骨骼", true);
+      return;
+    }
+    bones.forEach((b) => {
+      if (b.parent_id === removed.id) b.parent_id = removed.parent_id;
+    });
+    bones.splice(idx, 1);
+    state.rigEditor.selectedId = bones[0].id;
+    renderRigEditor();
+    recomputeActiveMeshWeights();
+  }
+
+  async function recomputeActiveMeshWeights() {
+    const p = state.currentProject;
+    if (!p || !p.rig || !p.rig.skinned_mesh) return;
+    try {
+      const res = await api(`/api/projects/${encodeURIComponent(p.id)}/rig/recompute-weights`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          bones: p.rig.skinned_mesh.bones || [],
+          falloff: p.rig.skinned_mesh.weight_falloff || 2.8,
+          max_influences: 3,
+        }),
+      });
+      state.currentProject = res.project;
+      renderRigEditor();
+      toast("已按当前骨骼重算网格权重");
+    } catch (err) {
+      toast(err.message, true);
+    }
   }
 
   function drawRigCanvas() {
@@ -1230,148 +2085,1003 @@ Unity / UE 提示：
 
     const p = state.currentProject;
     const rig = p && p.rig ? p.rig : null;
-    if (!rig || !rig.parts) return;
+    if (!rig || ((!rig.parts || rig.parts.length === 0) && !rig.skinned_mesh)) return;
 
-    const sw = (rig.sheet_size && rig.sheet_size[0]) || 1024;
-    const sh = (rig.sheet_size && rig.sheet_size[1]) || 1024;
-    const scale = Math.min((w - 40) / sw, (h - 40) / sh);
-    const ox = (w - sw * scale) / 2;
-    const oy = (h - sh * scale) / 2;
+    const { scale, ox, oy, contentH } = getRigViewport(rig, canvas);
+    const activeMode = getActiveRigMode(rig);
+    const animMode = state.rigEditor.animMode || "pose";
+    const t = state.rigEditor.animTime || 0;
+    const facing = rig.facing || "side_right";
+    const testRots = state.rigEditor.testRotations || {};
+    const showBones = !$("rigShowBones") || $("rigShowBones").checked;
 
-    const sorted = [...rig.parts].sort((a, b) => (a.z_index || 0) - (b.z_index || 0));
-    const explode = Boolean($("rigExplodePreview") && $("rigExplodePreview").checked);
-    const rootPt = rig.parts.find((x) => !x.parent_id) || rig.parts[0];
+    if (activeMode === "skinned_mesh" && rig.skinned_mesh) {
+      const sm = rig.skinned_mesh;
+      const bones = sm.bones || [];
+      const verts = sm.vertices || [];
+      const tris = sm.triangles || [];
+      const [bx0, by0, cw, ch] = sm.sheet_bbox || [0, 0, sm.width, sm.height];
+
+      // Subtle floor reference at foot bottom
+      const footY = oy + (by0 + ch) * scale;
+      ctx.strokeStyle = "rgba(255,255,255,0.12)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(20, footY);
+      ctx.lineTo(w - 20, footY);
+      ctx.stroke();
+
+      const xforms = computeRigTransforms(bones, animMode, t, facing, testRots, contentH, true);
+
+      // Compute LBS deformed vertex positions in canvas coordinates
+      const defCanvas = new Array(verts.length);
+      for (let v = 0; v < verts.length; v++) {
+        const rx = bx0 + verts[v][0];
+        const ry = by0 + verts[v][1];
+        let wx = 0, wy = 0, wSum = 0;
+        for (let bi = 0; bi < bones.length; bi++) {
+          const bw = (bones[bi].weights && bones[bi].weights[v]) || 0;
+          if (bw <= 0) continue;
+          const xf = xforms.get(bones[bi].id);
+          if (!xf) continue;
+          const [tx, ty] = applyMat2D(xf.S, rx, ry);
+          wx += bw * tx;
+          wy += bw * ty;
+          wSum += bw;
+        }
+        if (wSum <= 1e-5) {
+          wx = rx;
+          wy = ry;
+        } else if (Math.abs(wSum - 1.0) > 1e-3) {
+          wx /= wSum;
+          wy /= wSum;
+        }
+        defCanvas[v] = [ox + wx * scale, oy + wy * scale];
+      }
+
+      // Draw textured deformed triangles
+      const meshImg = state.rigEditor.meshImg;
+      if (meshImg && meshImg.complete && meshImg.naturalWidth) {
+        for (let ti = 0; ti < tris.length; ti++) {
+          const [i0, i1, i2] = tris[ti];
+          const p0 = defCanvas[i0], p1 = defCanvas[i1], p2 = defCanvas[i2];
+          const u0 = verts[i0][0], v0 = verts[i0][1];
+          const u1 = verts[i1][0], v1 = verts[i1][1];
+          const u2 = verts[i2][0], v2 = verts[i2][1];
+
+          const du1 = u1 - u0, dv1 = v1 - v0;
+          const du2 = u2 - u0, dv2 = v2 - v0;
+          const det = du1 * dv2 - du2 * dv1;
+          if (Math.abs(det) < 1e-6) continue;
+
+          const dx1 = p1[0] - p0[0], dy1 = p1[1] - p0[1];
+          const dx2 = p2[0] - p0[0], dy2 = p2[1] - p0[1];
+          const a = (dx1 * dv2 - dx2 * dv1) / det;
+          const b = (dy1 * dv2 - dy2 * dv1) / det;
+          const c = (du1 * dx2 - du2 * dx1) / det;
+          const d = (du1 * dy2 - du2 * dy1) / det;
+          const e = p0[0] - a * u0 - c * v0;
+          const f = p0[1] - b * u0 - d * v0;
+
+          // Expand clip triangle slightly from centroid to remove sub-pixel seams
+          const cx = (p0[0] + p1[0] + p2[0]) / 3;
+          const cy = (p0[1] + p1[1] + p2[1]) / 3;
+          const expand = (pt) => {
+            const vx = pt[0] - cx, vy = pt[1] - cy;
+            const dLen = Math.hypot(vx, vy) || 1;
+            return [pt[0] + (vx / dLen) * 0.55, pt[1] + (vy / dLen) * 0.55];
+          };
+          const e0 = expand(p0), e1 = expand(p1), e2 = expand(p2);
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.moveTo(e0[0], e0[1]);
+          ctx.lineTo(e1[0], e1[1]);
+          ctx.lineTo(e2[0], e2[1]);
+          ctx.closePath();
+          ctx.clip();
+          ctx.setTransform(a, b, c, d, e, f);
+          ctx.drawImage(meshImg, 0, 0);
+          ctx.restore();
+        }
+      }
+
+      // Optional wireframe overlay
+      if ($("rigShowMesh") && $("rigShowMesh").checked) {
+        ctx.strokeStyle = "rgba(76, 194, 255, 0.34)";
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        for (let ti = 0; ti < tris.length; ti++) {
+          const [i0, i1, i2] = tris[ti];
+          const p0 = defCanvas[i0], p1 = defCanvas[i1], p2 = defCanvas[i2];
+          ctx.moveTo(p0[0], p0[1]);
+          ctx.lineTo(p1[0], p1[1]);
+          ctx.lineTo(p2[0], p2[1]);
+          ctx.lineTo(p0[0], p0[1]);
+        }
+        ctx.stroke();
+      }
+
+      // Optional selected-bone weight heatmap
+      if ($("rigShowWeights") && $("rigShowWeights").checked && state.rigEditor.selectedId) {
+        const selBone = bones.find((b) => b.id === state.rigEditor.selectedId);
+        if (selBone && selBone.weights) {
+          for (let v = 0; v < verts.length; v++) {
+            const wVal = selBone.weights[v] || 0;
+            if (wVal < 0.02) continue;
+            ctx.fillStyle = weightHeatColor(wVal);
+            ctx.beginPath();
+            ctx.arc(defCanvas[v][0], defCanvas[v][1], 3.5 + wVal * 3.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
+
+      // Draw bones & joint/tip handles
+      if (showBones) {
+        bones.forEach((b) => {
+          const xf = xforms.get(b.id);
+          if (!xf) return;
+          const [sx, sy] = applyMat2D(xf.S, b.pos_x, b.pos_y);
+          const [tx, ty] = applyMat2D(xf.S, b.tip_x ?? b.pos_x, b.tip_y ?? (b.pos_y + 24));
+          const cx0 = ox + sx * scale, cy0 = oy + sy * scale;
+          const cx1 = ox + tx * scale, cy1 = oy + ty * scale;
+          const isSel = state.rigEditor.selectedId === b.id;
+          drawBoneGizmo(ctx, cx0, cy0, cx1, cy1, isSel);
+
+          ctx.fillStyle = isSel ? "#f87171" : "#fbbf24";
+          ctx.beginPath();
+          ctx.arc(cx0, cy0, isSel ? 5.5 : 4.2, 0, Math.PI * 2);
+          ctx.fill();
+
+          // Tip diamond handle
+          ctx.fillStyle = isSel ? "#4cc2ff" : "#34d399";
+          ctx.beginPath();
+          ctx.moveTo(cx1, cy1 - 4.5);
+          ctx.lineTo(cx1 + 4.5, cy1);
+          ctx.lineTo(cx1, cy1 + 4.5);
+          ctx.lineTo(cx1 - 4.5, cy1);
+          ctx.closePath();
+          ctx.fill();
+        });
+
+        // Slots deformed by parent bone
+        (rig.slots || []).forEach((sl) => {
+          const xf = xforms.get(sl.parent_id);
+          const [wx, wy] = xf ? applyMat2D(xf.S, sl.pos_x, sl.pos_y) : [sl.pos_x, sl.pos_y];
+          const sx = ox + wx * scale, sy = oy + wy * scale;
+          const isSel = state.rigEditor.selectedKind === "slot" && state.rigEditor.selectedId === sl.name;
+          ctx.strokeStyle = isSel ? "#ffffff" : "#22d3ee";
+          ctx.lineWidth = isSel ? 2.5 : 2;
+          ctx.beginPath();
+          ctx.arc(sx, sy, 6.5, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.fillStyle = "#22d3ee";
+          ctx.font = "11px sans-serif";
+          ctx.fillText(sl.name, sx + 9, sy + 4);
+        });
+      }
+      return;
+    }
+
+    // ---- Parts (Rigid Sprite2D) Mode ----
+    const parts = rig.parts || [];
+    const sorted = [...parts].sort((a, b) => (a.z_index || 0) - (b.z_index || 0));
+    const explode = animMode === "pose" && Boolean($("rigExplodePreview") && $("rigExplodePreview").checked);
+    const rootPt = parts.find((x) => !x.parent_id) || parts[0];
     const explodeOffset = (pt) => {
       if (!explode || !rootPt || pt.id === rootPt.id) return { dx: 0, dy: 0 };
-      return {
-        dx: (pt.pos_x - rootPt.pos_x) * 0.35,
-        dy: (pt.pos_y - rootPt.pos_y) * 0.35,
-      };
+      return { dx: (pt.pos_x - rootPt.pos_x) * 0.35, dy: (pt.pos_y - rootPt.pos_y) * 0.35 };
     };
+
+    const xforms = computeRigTransforms(parts, animMode, t, facing, testRots, contentH, false);
 
     sorted.forEach((pt) => {
       const img = state.rigEditor.partImgs.get(`${p.id}:${pt.file}`);
+      const xf = xforms.get(pt.id);
+      if (!xf) return;
       const off = explodeOffset(pt);
-      const cx = ox + (pt.pos_x + off.dx) * scale;
-      const cy = oy + (pt.pos_y + off.dy) * scale;
-      const dw = pt.width * scale;
-      const dh = pt.height * scale;
-      const pxOff = pt.pivot_x * scale;
-      const pyOff = pt.pivot_y * scale;
+      const M = xf.M;
+
+      ctx.save();
+      ctx.setTransform(scale, 0, 0, scale, ox + off.dx * scale, oy + off.dy * scale);
+      ctx.transform(M[0], M[1], M[2], M[3], M[4], M[5]);
+      const restRad = ((Number(pt.rest_rot_deg) || 0) * Math.PI) / 180;
+      if (restRad) ctx.rotate(restRad);
       if (img && img.complete && img.naturalWidth) {
-        ctx.drawImage(img, cx - pxOff, cy - pyOff, dw, dh);
+        ctx.drawImage(img, -pt.pivot_x, -pt.pivot_y, pt.width, pt.height);
       }
-      if (state.rigEditor.selectedId === pt.id) {
+      if (showBones && state.rigEditor.selectedKind === "part" && state.rigEditor.selectedId === pt.id) {
         ctx.strokeStyle = "#4cc2ff";
-        ctx.lineWidth = 1.5;
-        ctx.strokeRect(cx - pxOff, cy - pyOff, dw, dh);
+        ctx.lineWidth = 1.5 / Math.max(0.2, scale);
+        ctx.strokeRect(-pt.pivot_x, -pt.pivot_y, pt.width, pt.height);
       }
+      ctx.restore();
     });
 
-    // Draw parent-child bone lines, red pivot dots, and cyan weapon/flask slot markers
-    const byId = new Map(rig.parts.map((x) => [x.id, x]));
-    rig.parts.forEach((pt) => {
-      const off = explodeOffset(pt);
-      const cx = ox + (pt.pos_x + off.dx) * scale;
-      const cy = oy + (pt.pos_y + off.dy) * scale;
-      if (pt.parent_id && byId.has(pt.parent_id)) {
-        const par = byId.get(pt.parent_id);
-        const pOff = explodeOffset(par);
-        ctx.strokeStyle = "rgba(52, 211, 153, 0.85)";
-        ctx.lineWidth = 2;
+    if (showBones) {
+      const byId = new Map(parts.map((x) => [x.id, x]));
+      parts.forEach((pt) => {
+        const xf = xforms.get(pt.id);
+        if (!xf) return;
+        const off = explodeOffset(pt);
+        const cx = ox + (xf.worldPos[0] + off.dx) * scale;
+        const cy = oy + (xf.worldPos[1] + off.dy) * scale;
+        const isSel = state.rigEditor.selectedKind === "part" && state.rigEditor.selectedId === pt.id;
+
+        if (pt.parent_id && byId.has(pt.parent_id)) {
+          const par = byId.get(pt.parent_id);
+          const pXf = xforms.get(par.id);
+          const pOff = explodeOffset(par);
+          if (pXf) {
+            drawBoneGizmo(
+              ctx,
+              ox + (pXf.worldPos[0] + pOff.dx) * scale,
+              oy + (pXf.worldPos[1] + pOff.dy) * scale,
+              cx,
+              cy,
+              isSel
+            );
+          }
+        }
+
+        ctx.fillStyle = isSel ? "#f87171" : "#fbbf24";
         ctx.beginPath();
-        ctx.moveTo(ox + (par.pos_x + pOff.dx) * scale, oy + (par.pos_y + pOff.dy) * scale);
-        ctx.lineTo(cx, cy);
+        ctx.arc(cx, cy, isSel ? 5.5 : 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      });
+
+      (rig.slots || []).forEach((sl) => {
+        const par = byId.get(sl.parent_id);
+        const pXf = par ? xforms.get(par.id) : null;
+        const pOff = par ? explodeOffset(par) : { dx: 0, dy: 0 };
+        const [wx, wy] = pXf ? applyMat2D(pXf.S, sl.pos_x, sl.pos_y) : [sl.pos_x, sl.pos_y];
+        const sx = ox + (wx + pOff.dx) * scale;
+        const sy = oy + (wy + pOff.dy) * scale;
+        const isSel = state.rigEditor.selectedKind === "slot" && state.rigEditor.selectedId === sl.name;
+        ctx.strokeStyle = isSel ? "#ffffff" : "#22d3ee";
+        ctx.lineWidth = isSel ? 2.5 : 2;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 6.5, 0, Math.PI * 2);
         ctx.stroke();
+        ctx.fillStyle = "#22d3ee";
+        ctx.font = "11px sans-serif";
+        ctx.fillText(sl.name, sx + 9, sy + 4);
+      });
+    }
+  }
+
+  // ---- Step 6: Per-Part Inline Mask Editor ----
+  function closeRigPartMaskEditor() {
+    state.rigEditor.maskEdit.open = false;
+    state.rigEditor.maskEdit.partId = null;
+    state.rigEditor.maskEdit.undoStack = [];
+    if ($("rigPartMaskCard")) $("rigPartMaskCard").classList.add("hidden");
+  }
+
+  function redrawRigPartMaskCanvas() {
+    const { srcImg, maskCanvas } = state.rigEditor.maskEdit;
+    const view = $("rigPartMaskCanvas");
+    if (!srcImg || !maskCanvas || !view) return;
+    const ctx = view.getContext("2d");
+    const w = view.width, h = view.height;
+    const sq = 12;
+    for (let y = 0; y < h; y += sq) {
+      for (let x = 0; x < w; x += sq) {
+        ctx.fillStyle = ((x / sq + y / sq) % 2 === 0) ? "#232a38" : "#2f384a";
+        ctx.fillRect(x, y, sq, sq);
       }
-      ctx.fillStyle = state.rigEditor.selectedId === pt.id ? "#f87171" : "#fbbf24";
-      ctx.beginPath();
-      ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
-      ctx.fill();
+    }
+    const tmp = document.createElement("canvas");
+    tmp.width = w; tmp.height = h;
+    const tctx = tmp.getContext("2d");
+    tctx.drawImage(srcImg, 0, 0, w, h);
+    const srcData = tctx.getImageData(0, 0, w, h);
+    const maskData = maskCanvas.getContext("2d").getImageData(0, 0, w, h);
+    for (let i = 0; i < srcData.data.length; i += 4) {
+      srcData.data[i + 3] = maskData.data[i];
+    }
+    tctx.putImageData(srcData, 0, 0);
+    ctx.drawImage(tmp, 0, 0);
+  }
+
+  function openRigPartMaskEditor(partId) {
+    const p = state.currentProject;
+    const pt = p && p.rig && (p.rig.parts || []).find((x) => x.id === partId);
+    if (!pt) return;
+
+    const card = $("rigPartMaskCard");
+    if (!card) return;
+    card.classList.remove("hidden");
+    $("rigPartMaskTitle").textContent = `部件遮罩精修 · ${pt.name} (${pt.width}×${pt.height})`;
+    state.rigEditor.maskEdit.open = true;
+    state.rigEditor.maskEdit.partId = partId;
+    state.rigEditor.maskEdit.undoStack = [];
+
+    const srcUrl = fileUrl(p.id, pt.source_rel_path || pt.rel_path);
+    const fallbackUrl = fileUrl(p.id, pt.rel_path);
+    const maskUrl = pt.mask_rel_path ? fileUrl(p.id, pt.mask_rel_path) : fallbackUrl;
+
+    const loadImg = (url, fallback) => new Promise((resolve) => {
+      const im = new Image();
+      im.onload = () => resolve({ img: im, fromFallback: false });
+      im.onerror = () => {
+        if (fallback && fallback !== url) {
+          const im2 = new Image();
+          im2.onload = () => resolve({ img: im2, fromFallback: true });
+          im2.src = fallback;
+        } else {
+          resolve({ img: im, fromFallback: true });
+        }
+      };
+      im.src = url;
     });
 
-    (rig.slots || []).forEach((sl) => {
-      const par = byId.get(sl.parent_id);
-      const pOff = par ? explodeOffset(par) : { dx: 0, dy: 0 };
-      const sx = ox + (sl.pos_x + pOff.dx) * scale;
-      const sy = oy + (sl.pos_y + pOff.dy) * scale;
-      ctx.strokeStyle = "#22d3ee";
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(sx, sy, 6, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.fillStyle = "#22d3ee";
-      ctx.font = "11px sans-serif";
-      ctx.fillText(sl.name, sx + 8, sy + 4);
+    Promise.all([
+      loadImg(srcUrl, fallbackUrl),
+      loadImg(maskUrl, fallbackUrl),
+    ]).then(([srcRes, maskRes]) => {
+      const srcImg = srcRes.img;
+      const maskImg = maskRes.img;
+      const w = srcImg.naturalWidth || pt.width;
+      const h = srcImg.naturalHeight || pt.height;
+
+      state.rigEditor.maskEdit.srcImg = srcImg;
+      const off = document.createElement("canvas");
+      off.width = w; off.height = h;
+      const octx = off.getContext("2d");
+      octx.drawImage(maskImg, 0, 0, w, h);
+
+      // If mask loaded from RGBA part file (legacy project without _mask.png), extract alpha into RGB grayscale
+      if (!pt.mask_rel_path || maskRes.fromFallback) {
+        const md = octx.getImageData(0, 0, w, h);
+        for (let i = 0; i < md.data.length; i += 4) {
+          const a = md.data[i + 3];
+          md.data[i] = a;
+          md.data[i + 1] = a;
+          md.data[i + 2] = a;
+          md.data[i + 3] = 255;
+        }
+        octx.putImageData(md, 0, 0);
+      }
+      state.rigEditor.maskEdit.maskCanvas = off;
+
+      const view = $("rigPartMaskCanvas");
+      view.width = w;
+      view.height = h;
+      redrawRigPartMaskCanvas();
+      card.scrollIntoView({ behavior: "smooth", block: "nearest" });
     });
   }
 
-  function wireRigEvents() {
-    if ($("rigExplodePreview")) {
-      $("rigExplodePreview").onchange = () => drawRigCanvas();
+  function paintRigPartMaskAt(clientX, clientY) {
+    const view = $("rigPartMaskCanvas");
+    const { maskCanvas, brushMode } = state.rigEditor.maskEdit;
+    if (!maskCanvas || !view) return;
+    const rect = view.getBoundingClientRect();
+    const x = ((clientX - rect.left) / rect.width) * view.width;
+    const y = ((clientY - rect.top) / rect.height) * view.height;
+    const r = Number($("rigMaskBrushSize").value) * (view.width / Math.max(1, rect.width));
+
+    const mctx = maskCanvas.getContext("2d");
+    mctx.fillStyle = brushMode === "erase" ? "#000000" : "#ffffff";
+    mctx.beginPath();
+    mctx.arc(x, y, r / 2, 0, Math.PI * 2);
+    mctx.fill();
+    redrawRigPartMaskCanvas();
+  }
+
+  async function runRigSliceOrMesh(useExisting = false) {
+    if (!state.currentProject) return;
+    const f = $("rigSheetInput").files[0];
+    if (!useExisting && !f) {
+      toast("请先选择角色立绘或拆件图，或点击「用当前立绘生成」", true);
+      return;
     }
-    $("btnSliceRigSheet").onclick = async () => {
-      if (!state.currentProject) return;
-      const f = $("rigSheetInput").files[0];
-      if (!f) { toast("请先选择角色立绘或拆件图", true); return; }
-      const fd = new FormData();
-      fd.append("image", f);
-      fd.append("mode", $("rigSliceMode").value);
-      fd.append("split_strategy", $("rigSplitStrategy") ? $("rigSplitStrategy").value : "auto");
-      fd.append("neck_ratio", String((Number($("rigNeckRatio") ? $("rigNeckRatio").value : 40) || 40) / 100));
-      fd.append("hip_ratio", String((Number($("rigHipRatio") ? $("rigHipRatio").value : 69) || 69) / 100));
-      $("btnSliceRigSheet").disabled = true;
-      toast("正在智能识别并自动拆件…");
-      try {
-        const res = await api(`/api/projects/${encodeURIComponent(state.currentProject.id)}/rig/slice`, {
-          method: "POST",
-          body: fd,
-        });
-        state.currentProject = res.project;
-        state.rigEditor.partImgs.clear();
-        state.rigEditor.selectedId = null;
-        renderRigEditor();
-        toast(`切片成功，共识别 ${res.rig.parts.length} 个独立部件！`);
-      } catch (err) {
-        toast(err.message, true);
-      } finally {
-        $("btnSliceRigSheet").disabled = false;
+    const curRig = state.currentProject.rig;
+    if (curRig && ((curRig.parts && curRig.parts.length > 0) || curRig.skinned_mesh)) {
+      if (!window.confirm("当前已有骨骼配置，重新生成/切片会覆盖当前画布（已保存的方案存档会保留）。确定继续吗？")) {
+        return;
       }
+    }
+    const fd = new FormData();
+    if (!useExisting && f) fd.append("image", f);
+    fd.append("use_existing_image", useExisting ? "true" : "false");
+    fd.append("mode", $("rigSliceMode").value);
+    fd.append("split_strategy", $("rigSplitStrategy") ? $("rigSplitStrategy").value : "auto");
+    fd.append("facing", $("rigFacing") ? $("rigFacing").value : "side_right");
+    fd.append("neck_ratio", String((Number($("rigNeckRatio") ? $("rigNeckRatio").value : 40) || 40) / 100));
+    fd.append("hip_ratio", String((Number($("rigHipRatio") ? $("rigHipRatio").value : 69) || 69) / 100));
+    fd.append("mesh_density", String(Number($("rigMeshDensity") ? $("rigMeshDensity").value : 18) || 18));
+
+    $("btnSliceRigSheet").disabled = true;
+    $("btnUseExistingRigImg").disabled = true;
+    toast("正在生成 2D 骨骼 / 软蒙皮网格…");
+    try {
+      const res = await api(`/api/projects/${encodeURIComponent(state.currentProject.id)}/rig/slice`, {
+        method: "POST",
+        body: fd,
+      });
+      state.currentProject = res.project;
+      state.rigEditor.partImgs.clear();
+      state.rigEditor.meshImg = null;
+      state.rigEditor.meshImgKey = "";
+      state.rigEditor.selectedId = null;
+      state.rigEditor.testRotations = {};
+      closeRigPartMaskEditor();
+      renderRigEditor();
+      if (res.rig.rig_mode === "skinned_mesh" && res.rig.skinned_mesh) {
+        const sm = res.rig.skinned_mesh;
+        toast(`软蒙皮网格生成成功：${sm.vertices.length} 顶点 · ${sm.triangles.length} 三角面 · ${sm.bones.length} 根骨骼！`);
+      } else {
+        toast(`切片成功，共识别 ${res.rig.parts.length} 个独立部件！`);
+      }
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      $("btnSliceRigSheet").disabled = false;
+      $("btnUseExistingRigImg").disabled = false;
+    }
+  }
+
+  function wireRigEvents() {
+    if ($("btnRigGenCopyPrompt")) {
+      $("btnRigGenCopyPrompt").onclick = () => refreshRigPartsPrompt(true).catch((err) => toast(err.message, true));
+    }
+    ["rigPromptPreset", "rigPromptStyle", "rigPromptBackdrop", "rigFacing", "rigPromptUseRef", "rigPromptIncludeWeapon"].forEach((id) => {
+      if ($(id)) {
+        $(id).onchange = () => refreshRigPartsPrompt(false).catch(() => {});
+      }
+    });
+    if ($("btnRigSwitchConnected")) {
+      $("btnRigSwitchConnected").onclick = () => {
+        if ($("rigSliceMode")) $("rigSliceMode").value = "hybrid";
+        if ($("rigSplitStrategy")) $("rigSplitStrategy").value = "connected";
+        if ($("rigSheetInput")) $("rigSheetInput").scrollIntoView({ behavior: "smooth", block: "center" });
+        toast("已切换到「AI+纯色切片 + 仅平铺图连通域切片」，请上传 Google 生成的拆件图！");
+      };
+    }
+
+    if ($("rigShowBones")) $("rigShowBones").onchange = () => drawRigCanvas();
+    if ($("rigExplodePreview")) $("rigExplodePreview").onchange = () => drawRigCanvas();
+    if ($("rigShowMesh")) $("rigShowMesh").onchange = () => drawRigCanvas();
+    if ($("rigShowWeights")) $("rigShowWeights").onchange = () => drawRigCanvas();
+
+    if ($("rigAnimMode")) {
+      $("rigAnimMode").onchange = (e) => {
+        state.rigEditor.animMode = e.target.value;
+        state.rigEditor.animTime = 0;
+        if (state.rigEditor.animMode !== "pose") state.rigEditor.animPlaying = true;
+        if ($("btnRigAnimToggle")) $("btnRigAnimToggle").textContent = state.rigEditor.animPlaying ? "暂停" : "播放";
+        drawRigCanvas();
+      };
+    }
+    if ($("btnRigAnimToggle")) {
+      $("btnRigAnimToggle").onclick = () => {
+        if (state.rigEditor.animMode === "pose") {
+          state.rigEditor.animMode = "idle";
+          if ($("rigAnimMode")) $("rigAnimMode").value = "idle";
+          state.rigEditor.animPlaying = true;
+        } else {
+          state.rigEditor.animPlaying = !state.rigEditor.animPlaying;
+        }
+        $("btnRigAnimToggle").textContent = state.rigEditor.animPlaying ? "暂停" : "播放";
+        drawRigCanvas();
+      };
+    }
+    if ($("rigAnimSpeed")) {
+      $("rigAnimSpeed").oninput = (e) => {
+        state.rigEditor.animSpeed = Number(e.target.value) || 1.0;
+      };
+    }
+    if ($("rigRotSlider")) {
+      $("rigRotSlider").oninput = (e) => {
+        const deg = Number(e.target.value) || 0;
+        if (state.rigEditor.selectedId) {
+          state.rigEditor.testRotations[state.rigEditor.selectedId] = deg;
+        }
+        if ($("rigRotVal")) $("rigRotVal").textContent = `${deg}°`;
+        drawRigCanvas();
+      };
+    }
+    if ($("btnRigResetPose")) {
+      $("btnRigResetPose").onclick = () => {
+        state.rigEditor.testRotations = {};
+        state.rigEditor.animMode = "pose";
+        if ($("rigAnimMode")) $("rigAnimMode").value = "pose";
+        syncRigRotSlider();
+        drawRigCanvas();
+      };
+    }
+    if ($("btnRigBakeRot")) {
+      $("btnRigBakeRot").onclick = () => {
+        const rig = state.currentProject && state.currentProject.rig;
+        if (!rig || getActiveRigMode(rig) !== "parts") {
+          toast("请在「刚体拆件模式」下选中部件后使用设为基准角", true);
+          return;
+        }
+        const pt = (rig.parts || []).find((x) => x.id === state.rigEditor.selectedId);
+        if (!pt) {
+          toast("请先选中一个部件", true);
+          return;
+        }
+        const deg = Number(state.rigEditor.testRotations[pt.id]) || 0;
+        if (!deg) {
+          toast("请先拖动「测试旋转」滑块调整角度，再点击设为基准角", true);
+          return;
+        }
+        pt.rest_rot_deg = Math.round(((Number(pt.rest_rot_deg) || 0) + deg) * 10) / 10;
+        // Rotate descendant joints around this part's pivot so lower limbs stay attached
+        const rad = (deg * Math.PI) / 180;
+        const c = Math.cos(rad), s = Math.sin(rad);
+        const descIds = new Set();
+        const queue = [pt.id];
+        while (queue.length > 0) {
+          const curId = queue.shift();
+          (rig.parts || []).forEach((ch) => {
+            if (ch.parent_id === curId && !descIds.has(ch.id) && ch.id !== pt.id) {
+              descIds.add(ch.id);
+              const dx = Number(ch.pos_x || 0) - pt.pos_x;
+              const dy = Number(ch.pos_y || 0) - pt.pos_y;
+              ch.pos_x = Math.round((pt.pos_x + c * dx - s * dy) * 10) / 10;
+              ch.pos_y = Math.round((pt.pos_y + s * dx + c * dy) * 10) / 10;
+              queue.push(ch.id);
+            }
+          });
+        }
+        state.rigEditor.testRotations[pt.id] = 0;
+        renderRigEditor();
+        toast(`已将 ${deg}° 写入「${pt.name}」静止基准角，请记得保存或另存方案`);
+      };
+    }
+
+    if ($("rigPresetSelect")) {
+      $("rigPresetSelect").onchange = (e) => {
+        state.rigEditor.selectedPresetId = e.target.value;
+        renderRigPresets();
+      };
+    }
+    const buildPresetBody = (name, presetId = null) => {
+      const rig = state.currentProject && state.currentProject.rig;
+      return {
+        name,
+        preset_id: presetId,
+        rig_mode: getActiveRigMode(rig),
+        facing: (rig && rig.facing) || ($("rigFacing") ? $("rigFacing").value : "side_right"),
+        parts: (rig && rig.parts) || [],
+        slots: (rig && rig.slots) || [],
+        bones: (rig && rig.skinned_mesh && rig.skinned_mesh.bones) || [],
+      };
     };
+    if ($("btnRigSavePreset")) {
+      $("btnRigSavePreset").onclick = async () => {
+        const p = state.currentProject;
+        if (!p || !p.rig) return;
+        const count = ((p.rig.presets || []).length) + 1;
+        const name = window.prompt("请输入方案名称：", `${p.name || "角色"} 方案 ${count}`);
+        if (!name || !name.trim()) return;
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(p.id)}/rig/presets`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(buildPresetBody(name.trim())),
+          });
+          state.currentProject = res.project;
+          state.rigEditor.selectedPresetId = res.preset.id;
+          renderRigEditor();
+          toast(`已保存方案「${res.preset.name}」`);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+    }
+    if ($("btnRigOverwritePreset")) {
+      $("btnRigOverwritePreset").onclick = async () => {
+        const p = state.currentProject;
+        const pid = state.rigEditor.selectedPresetId;
+        if (!p || !p.rig || !pid) return;
+        const cur = (p.rig.presets || []).find((x) => x.id === pid);
+        const curName = cur ? cur.name : "当前方案";
+        if (!window.confirm(`确定用当前画布配置覆盖保存方案「${curName}」吗？`)) return;
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(p.id)}/rig/presets`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(buildPresetBody(curName, pid)),
+          });
+          state.currentProject = res.project;
+          renderRigEditor();
+          toast(`已覆盖更新方案「${res.preset.name}」`);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+    }
+    if ($("btnRigLoadPreset")) {
+      $("btnRigLoadPreset").onclick = async () => {
+        const p = state.currentProject;
+        const pid = state.rigEditor.selectedPresetId;
+        if (!p || !pid) return;
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(p.id)}/rig/presets/${encodeURIComponent(pid)}/load`, {
+            method: "POST",
+          });
+          state.currentProject = res.project;
+          state.rigEditor.partImgs.clear();
+          state.rigEditor.meshImg = null;
+          state.rigEditor.meshImgKey = "";
+          state.rigEditor.testRotations = {};
+          state.rigEditor.animMode = "pose";
+          if ($("rigAnimMode")) $("rigAnimMode").value = "pose";
+          state.rigEditor.zoom = 1.0;
+          state.rigEditor.panX = 0;
+          state.rigEditor.panY = 0;
+          if ($("rigZoomSlider")) $("rigZoomSlider").value = "1.0";
+          closeRigPartMaskEditor();
+          renderRigEditor();
+          toast(`已加载方案「${res.preset.name}」`);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+    }
+    if ($("btnRigDeletePreset")) {
+      $("btnRigDeletePreset").onclick = async () => {
+        const p = state.currentProject;
+        const pid = state.rigEditor.selectedPresetId;
+        if (!p || !p.rig || !pid) return;
+        const cur = (p.rig.presets || []).find((x) => x.id === pid);
+        if (!window.confirm(`确定删除方案「${cur ? cur.name : pid}」吗？`)) return;
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(p.id)}/rig/presets/${encodeURIComponent(pid)}`, {
+            method: "DELETE",
+          });
+          state.currentProject = res.project;
+          state.rigEditor.selectedPresetId = "";
+          renderRigEditor();
+          toast("已删除保存方案");
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+    }
+    if ($("rigZoomSlider")) {
+      $("rigZoomSlider").oninput = (e) => {
+        state.rigEditor.zoom = Number(e.target.value) || 1.0;
+        drawRigCanvas();
+      };
+    }
+    if ($("btnRigResetView")) {
+      $("btnRigResetView").onclick = () => {
+        state.rigEditor.zoom = 1.0;
+        state.rigEditor.panX = 0;
+        state.rigEditor.panY = 0;
+        if ($("rigZoomSlider")) $("rigZoomSlider").value = "1.0";
+        drawRigCanvas();
+      };
+    }
+
+    if ($("rigModeSwitchMesh")) {
+      $("rigModeSwitchMesh").onclick = () => {
+        const rig = state.currentProject && state.currentProject.rig;
+        if (!rig || !rig.skinned_mesh) return;
+        rig.rig_mode = "skinned_mesh";
+        state.rigEditor.selectedId = (rig.skinned_mesh.bones[0] && rig.skinned_mesh.bones[0].id) || null;
+        state.rigEditor.selectedKind = "bone";
+        renderRigEditor();
+      };
+    }
+    if ($("rigModeSwitchParts")) {
+      $("rigModeSwitchParts").onclick = () => {
+        const rig = state.currentProject && state.currentProject.rig;
+        if (!rig || !rig.parts || rig.parts.length === 0) return;
+        rig.rig_mode = "parts";
+        state.rigEditor.selectedId = rig.parts[0].id;
+        state.rigEditor.selectedKind = "part";
+        renderRigEditor();
+      };
+    }
+
+    $("btnSliceRigSheet").onclick = () => runRigSliceOrMesh(false);
+    if ($("btnUseExistingRigImg")) {
+      $("btnUseExistingRigImg").onclick = () => runRigSliceOrMesh(true);
+    }
 
     const rc = $("rigCanvas");
+    rc.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.1 : 0.9;
+      state.rigEditor.zoom = Math.max(0.5, Math.min(2.5, Math.round(state.rigEditor.zoom * factor * 100) / 100));
+      if ($("rigZoomSlider")) $("rigZoomSlider").value = String(state.rigEditor.zoom);
+      drawRigCanvas();
+    }, { passive: false });
+
     rc.addEventListener("pointerdown", (e) => {
       const rig = state.currentProject && state.currentProject.rig;
-      if (!rig || !state.rigEditor.selectedId) return;
-      state.rigEditor.dragging = true;
-      state.rigEditor.dragMode = e.shiftKey ? "pivot" : "pos";
+      if (!rig) return;
+      const rect = rc.getBoundingClientRect();
+      const cx = (e.clientX - rect.left) * (rc.width / Math.max(1, rect.width));
+      const cy = (e.clientY - rect.top) * (rc.height / Math.max(1, rect.height));
+      state.rigEditor.dragViewport = null;
+      const vp = getRigViewport(rig, rc);
+      const { scale, ox, oy } = vp;
+      const wx = (cx - ox) / scale;
+      const wy = (cy - oy) / scale;
+
       state.rigEditor.lastX = e.clientX;
       state.rigEditor.lastY = e.clientY;
-      rc.setPointerCapture(e.pointerId);
+      state.rigEditor.movedMeshBone = false;
+
+      if (e.button === 1 || e.altKey) {
+        state.rigEditor.dragging = true;
+        state.rigEditor.dragMode = "pan";
+        rc.setPointerCapture(e.pointerId);
+        return;
+      }
+
+      if (state.rigEditor.animMode !== "pose") {
+        toast("当前正在动画试播，切回「姿态编辑」后再拖拽骨骼/部件");
+        return;
+      }
+
+      state.rigEditor.dragViewport = vp;
+
+      const activeMode = getActiveRigMode(rig);
+
+      // 1. Hit-test cyan slots
+      const hitSlot = (rig.slots || []).find((sl) => {
+        const sx = ox + sl.pos_x * scale;
+        const sy = oy + sl.pos_y * scale;
+        return Math.hypot(cx - sx, cy - sy) <= 11;
+      });
+      if (hitSlot) {
+        state.rigEditor.selectedKind = "slot";
+        state.rigEditor.selectedId = hitSlot.name;
+        state.rigEditor.dragging = true;
+        state.rigEditor.dragMode = "slot";
+        rc.setPointerCapture(e.pointerId);
+        drawRigCanvas();
+        return;
+      }
+
+      if (activeMode === "skinned_mesh" && rig.skinned_mesh) {
+        const bones = rig.skinned_mesh.bones || [];
+        // Hit-test bone tips first
+        for (let i = bones.length - 1; i >= 0; i--) {
+          const b = bones[i];
+          const tx = ox + Number(b.tip_x ?? b.pos_x) * scale;
+          const ty = oy + Number(b.tip_y ?? (b.pos_y + 24)) * scale;
+          if (Math.hypot(cx - tx, cy - ty) <= 11) {
+            state.rigEditor.selectedId = b.id;
+            state.rigEditor.selectedKind = "bone";
+            state.rigEditor.dragging = true;
+            state.rigEditor.dragMode = "tip";
+            rc.setPointerCapture(e.pointerId);
+            renderRigEditor();
+            return;
+          }
+        }
+        // Hit-test bone root joints
+        for (let i = bones.length - 1; i >= 0; i--) {
+          const b = bones[i];
+          const bx = ox + Number(b.pos_x) * scale;
+          const by = oy + Number(b.pos_y) * scale;
+          if (Math.hypot(cx - bx, cy - by) <= 11) {
+            state.rigEditor.selectedId = b.id;
+            state.rigEditor.selectedKind = "bone";
+            state.rigEditor.dragging = true;
+            state.rigEditor.dragMode = e.shiftKey ? "joint_only" : "pos";
+            rc.setPointerCapture(e.pointerId);
+            renderRigEditor();
+            return;
+          }
+        }
+        return;
+      }
+
+      // Parts mode hit-testing
+      const parts = rig.parts || [];
+      // First check pivot circles
+      for (let i = parts.length - 1; i >= 0; i--) {
+        const pt = parts[i];
+        const px = ox + pt.pos_x * scale;
+        const py = oy + pt.pos_y * scale;
+        if (Math.hypot(cx - px, cy - py) <= 10) {
+          state.rigEditor.selectedId = pt.id;
+          state.rigEditor.selectedKind = "part";
+          state.rigEditor.dragging = true;
+          state.rigEditor.dragMode = "pivot";
+          rc.setPointerCapture(e.pointerId);
+          renderRigEditor();
+          return;
+        }
+      }
+
+      if (e.shiftKey && state.rigEditor.selectedId) {
+        state.rigEditor.dragging = true;
+        state.rigEditor.dragMode = "pivot";
+        rc.setPointerCapture(e.pointerId);
+        return;
+      }
+
+      // Hit-test part bounding rects top-down by z_index
+      const topDown = [...parts].sort((a, b) => (b.z_index || 0) - (a.z_index || 0));
+      const hitPart = topDown.find((pt) => {
+        const restRad = ((Number(pt.rest_rot_deg) || 0) * Math.PI) / 180;
+        const dx = wx - pt.pos_x;
+        const dy = wy - pt.pos_y;
+        const c = Math.cos(-restRad), s = Math.sin(-restRad);
+        const lx = c * dx - s * dy;
+        const ly = s * dx + c * dy;
+        return lx >= -pt.pivot_x && lx <= pt.width - pt.pivot_x && ly >= -pt.pivot_y && ly <= pt.height - pt.pivot_y;
+      });
+      if (hitPart) {
+        state.rigEditor.selectedId = hitPart.id;
+        state.rigEditor.selectedKind = "part";
+        state.rigEditor.dragging = true;
+        state.rigEditor.dragMode = "pos";
+        rc.setPointerCapture(e.pointerId);
+        renderRigEditor();
+      }
     });
+
     rc.addEventListener("pointermove", (e) => {
       if (!state.rigEditor.dragging) return;
       const rig = state.currentProject && state.currentProject.rig;
-      const pt = rig && rig.parts.find((x) => x.id === state.rigEditor.selectedId);
-      if (!pt) return;
-      const sw = (rig.sheet_size && rig.sheet_size[0]) || 1024;
-      const sh = (rig.sheet_size && rig.sheet_size[1]) || 1024;
-      const scale = Math.min((rc.width - 40) / sw, (rc.height - 40) / sh);
+      if (!rig) return;
+
       const rect = rc.getBoundingClientRect();
+      if (state.rigEditor.dragMode === "pan") {
+        state.rigEditor.panX += (e.clientX - state.rigEditor.lastX) * (rc.width / Math.max(1, rect.width));
+        state.rigEditor.panY += (e.clientY - state.rigEditor.lastY) * (rc.height / Math.max(1, rect.height));
+        state.rigEditor.lastX = e.clientX;
+        state.rigEditor.lastY = e.clientY;
+        drawRigCanvas();
+        return;
+      }
+
+      const { scale } = getRigViewport(rig, rc);
       const dx = ((e.clientX - state.rigEditor.lastX) * (rc.width / Math.max(1, rect.width))) / scale;
       const dy = ((e.clientY - state.rigEditor.lastY) * (rc.height / Math.max(1, rect.height))) / scale;
       state.rigEditor.lastX = e.clientX;
       state.rigEditor.lastY = e.clientY;
+
+      if (state.rigEditor.dragMode === "slot") {
+        const sl = (rig.slots || []).find((x) => x.name === state.rigEditor.selectedId);
+        if (sl) {
+          sl.pos_x = Math.round((sl.pos_x + dx) * 10) / 10;
+          sl.pos_y = Math.round((sl.pos_y + dy) * 10) / 10;
+          drawRigCanvas();
+        }
+        return;
+      }
+
+      if (getActiveRigMode(rig) === "skinned_mesh" && rig.skinned_mesh) {
+        const bone = (rig.skinned_mesh.bones || []).find((x) => x.id === state.rigEditor.selectedId);
+        if (!bone) return;
+        state.rigEditor.movedMeshBone = true;
+        if (state.rigEditor.dragMode === "tip") {
+          bone.tip_x = Math.round(((bone.tip_x ?? bone.pos_x) + dx) * 10) / 10;
+          bone.tip_y = Math.round(((bone.tip_y ?? bone.pos_y) + dy) * 10) / 10;
+        } else if (state.rigEditor.dragMode === "joint_only") {
+          bone.pos_x = Math.round((bone.pos_x + dx) * 10) / 10;
+          bone.pos_y = Math.round((bone.pos_y + dy) * 10) / 10;
+        } else {
+          bone.pos_x = Math.round((bone.pos_x + dx) * 10) / 10;
+          bone.pos_y = Math.round((bone.pos_y + dy) * 10) / 10;
+          bone.tip_x = Math.round(((bone.tip_x ?? bone.pos_x) + dx) * 10) / 10;
+          bone.tip_y = Math.round(((bone.tip_y ?? bone.pos_y) + dy) * 10) / 10;
+        }
+        drawRigCanvas();
+        return;
+      }
+
+      const pt = (rig.parts || []).find((x) => x.id === state.rigEditor.selectedId);
+      if (!pt) return;
       if (state.rigEditor.dragMode === "pivot") {
-        pt.pivot_x = Math.round((pt.pivot_x + dx) * 10) / 10;
-        pt.pivot_y = Math.round((pt.pivot_y + dy) * 10) / 10;
+        // Compensate pos_x/pos_y simultaneously so the sprite image stays locked in place while moving Pivot!
+        const restRad = ((Number(pt.rest_rot_deg) || 0) * Math.PI) / 180;
+        const cr = Math.cos(-restRad), sr = Math.sin(-restRad);
+        pt.pivot_x = Math.round((pt.pivot_x + cr * dx - sr * dy) * 10) / 10;
+        pt.pivot_y = Math.round((pt.pivot_y + sr * dx + cr * dy) * 10) / 10;
+        pt.pos_x = Math.round((pt.pos_x + dx) * 10) / 10;
+        pt.pos_y = Math.round((pt.pos_y + dy) * 10) / 10;
       } else {
         pt.pos_x = Math.round((pt.pos_x + dx) * 10) / 10;
         pt.pos_y = Math.round((pt.pos_y + dy) * 10) / 10;
       }
       drawRigCanvas();
     });
-    rc.addEventListener("pointerup", () => { state.rigEditor.dragging = false; });
+
+    rc.addEventListener("pointerup", () => {
+      const wasMeshMove = state.rigEditor.dragging && state.rigEditor.movedMeshBone;
+      const wasDragging = state.rigEditor.dragging;
+      state.rigEditor.dragging = false;
+      state.rigEditor.dragViewport = null;
+      state.rigEditor.movedMeshBone = false;
+      if (wasMeshMove) {
+        recomputeActiveMeshWeights();
+      } else if (wasDragging) {
+        drawRigCanvas();
+      }
+    });
+
+    // Inline Part Mask Editor events
+    if ($("btnRigMaskClose")) $("btnRigMaskClose").onclick = () => closeRigPartMaskEditor();
+    if ($("btnRigMaskErase")) {
+      $("btnRigMaskErase").onclick = () => {
+        state.rigEditor.maskEdit.brushMode = "erase";
+        $("btnRigMaskErase").classList.add("btn-primary");
+        $("btnRigMaskErase").classList.remove("btn-outline");
+        $("btnRigMaskRestore").classList.add("btn-outline");
+        $("btnRigMaskRestore").classList.remove("btn-primary");
+      };
+    }
+    if ($("btnRigMaskRestore")) {
+      $("btnRigMaskRestore").onclick = () => {
+        state.rigEditor.maskEdit.brushMode = "restore";
+        $("btnRigMaskRestore").classList.add("btn-primary");
+        $("btnRigMaskRestore").classList.remove("btn-outline");
+        $("btnRigMaskErase").classList.add("btn-outline");
+        $("btnRigMaskErase").classList.remove("btn-primary");
+      };
+    }
+    if ($("btnRigMaskUndo")) {
+      $("btnRigMaskUndo").onclick = () => {
+        const me = state.rigEditor.maskEdit;
+        if (!me.maskCanvas || me.undoStack.length === 0) return;
+        const snap = me.undoStack.pop();
+        me.maskCanvas.getContext("2d").putImageData(snap, 0, 0);
+        redrawRigPartMaskCanvas();
+      };
+    }
+    const pmc = $("rigPartMaskCanvas");
+    if (pmc) {
+      pmc.addEventListener("pointerdown", (e) => {
+        const me = state.rigEditor.maskEdit;
+        if (!me.maskCanvas) return;
+        const mctx = me.maskCanvas.getContext("2d");
+        me.undoStack.push(mctx.getImageData(0, 0, me.maskCanvas.width, me.maskCanvas.height));
+        if (me.undoStack.length > 15) me.undoStack.shift();
+        me.drawing = true;
+        pmc.setPointerCapture(e.pointerId);
+        paintRigPartMaskAt(e.clientX, e.clientY);
+      });
+      pmc.addEventListener("pointermove", (e) => {
+        if (!state.rigEditor.maskEdit.drawing) return;
+        paintRigPartMaskAt(e.clientX, e.clientY);
+      });
+      pmc.addEventListener("pointerup", () => {
+        state.rigEditor.maskEdit.drawing = false;
+      });
+    }
+    if ($("btnRigMaskSave")) {
+      $("btnRigMaskSave").onclick = () => {
+        const me = state.rigEditor.maskEdit;
+        const p = state.currentProject;
+        if (!me.maskCanvas || !p || !me.partId) return;
+        $("btnRigMaskSave").disabled = true;
+        me.maskCanvas.toBlob(async (blob) => {
+          try {
+            const fd = new FormData();
+            fd.append("mask", blob, "part_mask.png");
+            const res = await api(
+              `/api/projects/${encodeURIComponent(p.id)}/rig/parts/${encodeURIComponent(me.partId)}/mask`,
+              { method: "POST", body: fd }
+            );
+            state.currentProject = res.project;
+            const part = res.part;
+            state.rigEditor.partImgs.delete(`${p.id}:${part.file}`);
+            renderRigEditor();
+            toast(`部件「${part.name}」遮罩已保存！`);
+          } catch (err) {
+            toast(err.message, true);
+          } finally {
+            $("btnRigMaskSave").disabled = false;
+          }
+        }, "image/png");
+      };
+    }
 
     $("btnSaveRig").onclick = async () => {
       const rig = state.currentProject && state.currentProject.rig;
@@ -1379,7 +3089,13 @@ Unity / UE 提示：
       const res = await api(`/api/projects/${encodeURIComponent(state.currentProject.id)}/rig/update`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ parts: rig.parts, slots: rig.slots || [] }),
+        body: JSON.stringify({
+          parts: rig.parts || [],
+          slots: rig.slots || [],
+          rig_mode: getActiveRigMode(rig),
+          facing: rig.facing || ($("rigFacing") ? $("rigFacing").value : "side_right"),
+          skinned_mesh: rig.skinned_mesh || null,
+        }),
       });
       state.currentProject = res.project;
       toast("骨骼绑定配置已保存");
@@ -1390,20 +3106,24 @@ Unity / UE 提示：
       $("btnExportRig").disabled = true;
       try {
         await $("btnSaveRig").onclick();
+        const rig = state.currentProject.rig;
         const res = await api(`/api/projects/${encodeURIComponent(state.currentProject.id)}/rig/export`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             godot_res_dir: $("rigGodotResDir").value.trim() || "res://assets/rigs",
             direct_write_godot: $("rigDirectGodot").checked,
+            export_mode: getActiveRigMode(rig),
+            include_animations: $("rigIncludeAnims") ? $("rigIncludeAnims").checked : true,
           }),
         });
         const m = res.metadata;
         const syncMsg = (m.written_to_godot && m.written_to_godot.length)
           ? ` · 已直写 Godot (${m.written_to_godot.length} 个文件)`
           : "";
-        $("rigExportResult").innerHTML = `导出成功：<b>${m.tscn_file}</b>${syncMsg} · <a class="btn btn-sm btn-primary" href="${res.download_url}" download="${res.filename}">下载 ${res.filename}</a>`;
-        toast("Godot Skeleton2D .tscn 导出成功！");
+        const modeLabel = m.export_mode === "skinned_mesh" ? "Polygon2D 软蒙皮" : "Skeleton2D 刚体拆件";
+        $("rigExportResult").innerHTML = `导出成功 (${modeLabel})：<b>${m.tscn_file}</b>${syncMsg} · <a class="btn btn-sm btn-primary" href="${res.download_url}" download="${res.filename}">下载 ${res.filename}</a>`;
+        toast("Godot 4 骨骼场景 (.tscn) 导出成功！");
       } catch (err) {
         toast(err.message, true);
       } finally {
