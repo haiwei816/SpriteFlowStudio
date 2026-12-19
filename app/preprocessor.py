@@ -206,6 +206,14 @@ def build_character_image_prompt(
                     "Row 2: (6) far-side upper arm, (7) far-side forearm with hand, "
                     "(8) near-side thigh, (9) near-side shin/boot, (10) far-side thigh, (11) far-side shin/boot"
                 )
+        elif rig_preset == "dont_starve_swap":
+            parts_list = (
+                "Row 1: (1) bare character head without hat (head), (2) detached hat/helmet (swap_hat), "
+                "(3) unobstructed base torso (torso), (4) detached armor/outfit front-piece (swap_body), "
+                "(5) detached back accessory/scabbard (swap_back); "
+                "Row 2: (6) fluffy tail (tail), (7) near-side arm, (8) far-side arm, "
+                "(9) near-side leg with boot, (10) far-side leg with boot"
+            )
         else:  # standard_8 (default)
             if camera_view == "front_facing":
                 parts_list = (

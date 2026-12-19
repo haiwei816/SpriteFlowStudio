@@ -576,6 +576,7 @@
         <div class="rig-prompt-controls">
           <select id="rigPromptPreset" class="mini-select">
             <option value="standard_8" selected>标准 9 件：头+无遮挡躯干+披风+双节臂×2+双腿（推荐）</option>
+            <option value="dont_starve_swap">饥荒换装拆件：头+帽(swap_hat)+素体+护甲(swap_body)+背饰+尾+四肢</option>
             <option value="simple_6">精简 6 件：头+躯干+整臂×2+双腿</option>
             <option value="detailed_10">高精细 11 件：双节臂+双节腿+披风</option>
           </select>
@@ -635,6 +636,21 @@
             </div>
           </div>
 
+          <div class="rig-view-bar">
+            <div class="rig-view-tabs">
+              <button type="button" class="btn btn-sm rig-view-tab" data-rig-view="front"><span id="rigViewDot_front" class="rig-view-dot"></span>FRONT 正面</button>
+              <button type="button" class="btn btn-sm rig-view-tab active" data-rig-view="side"><span id="rigViewDot_side" class="rig-view-dot"></span>SIDE 侧面</button>
+              <button type="button" class="btn btn-sm rig-view-tab" data-rig-view="back"><span id="rigViewDot_back" class="rig-view-dot"></span>BACK 背面</button>
+            </div>
+            <div class="btn-row" style="margin:0; gap:6px; align-items:center;">
+              <input type="file" id="rigTurnaroundInput" accept="image/*" class="hidden" />
+              <button type="button" id="btnRigSliceTurnaround" class="btn btn-sm btn-outline" title="上传横向三视图 (FRONT | SIDE | BACK) 自动切分并绑定三朝向">三视图一键切入</button>
+              <label class="checkbox-inline" style="margin:0;"><input type="checkbox" id="rigFlipPreview" />镜像预览</label>
+              <label class="checkbox-inline" style="margin:0;"><input type="checkbox" id="rigShowGhost" checked />叠影对齐</label>
+              <button type="button" id="btnRigPlaytest" class="btn btn-sm btn-outline">W/A/S/D 试玩</button>
+            </div>
+          </div>
+
           <div class="preview-stage-wrap">
             <canvas id="rigCanvas" width="640" height="520"></canvas>
           </div>
@@ -644,7 +660,8 @@
               <option value="pose" selected>姿态编辑</option>
               <option value="idle">试播：待机 (Idle)</option>
               <option value="walk">试播：行走 (Walk)</option>
-              <option value="attack">试播：攻击 (Attack)</option>
+              <option value="attack">试播：近战挥砍 (Melee)</option>
+              <option value="attack_ranged">试播：远程射击 (Ranged)</option>
             </select>
             <button id="btnRigAnimToggle" class="btn btn-sm btn-outline">暂停</button>
             <label class="rig-mini-ctrl">
@@ -687,6 +704,7 @@
               <option value="side_right" selected>朝右 (Side Right)</option>
               <option value="side_left">朝左 (Side Left)</option>
               <option value="front">正面 (Front)</option>
+              <option value="back">背面 (Back / Up)</option>
             </select>
             <label class="rig-mini-ctrl">
               颈线%
@@ -743,6 +761,34 @@
             <button id="btnRigDeletePreset" class="btn btn-sm btn-ghost">删除</button>
           </div>
 
+          <div id="rigBuildsSection" class="rig-builds-card">
+            <div class="rig-build-row">
+              <span style="font-size:12px; color:#fbbf24; font-weight:700; white-space:nowrap;">换装皮肤包 (Builds)</span>
+              <select id="rigBuildSelect" class="mini-select" style="flex:1; min-width:130px;"></select>
+              <button type="button" id="btnRigNewBuild" class="btn btn-sm btn-outline">+ 新建皮肤包</button>
+              <button type="button" id="btnRigDelBuild" class="btn btn-sm btn-ghost">删除</button>
+            </div>
+            <div id="rigBuildOverrideBar" class="rig-build-row" style="margin-top:6px;">
+              <select id="rigBuildSymbol" class="mini-select" style="min-width:118px;">
+                <option value="swap_body">身体/护甲 (swap_body)</option>
+                <option value="swap_hat">帽子/头饰 (swap_hat)</option>
+                <option value="swap_back">背饰/披风 (swap_back)</option>
+                <option value="swap_weapon">手持武器 (swap_weapon)</option>
+              </select>
+              <input type="file" id="rigBuildOverrideFile" accept="image/*" style="flex:1; min-width:130px; font-size:11px;" />
+              <button type="button" id="btnRigUploadOverride" class="btn btn-sm btn-primary">上传替换贴图</button>
+              <button type="button" id="btnRigRemoveOverride" class="btn btn-sm btn-ghost">移除</button>
+            </div>
+            <div id="rigBuildTransformRow" class="rig-build-row" style="margin-top:6px;">
+              <label class="rig-mini-ctrl">X<input type="number" id="rigOvX" step="1" value="0" style="width:52px;" /></label>
+              <label class="rig-mini-ctrl">Y<input type="number" id="rigOvY" step="1" value="0" style="width:52px;" /></label>
+              <label class="rig-mini-ctrl">缩放<input type="number" id="rigOvScale" step="0.05" min="0.1" max="3" value="1.0" style="width:54px;" /></label>
+              <label class="rig-mini-ctrl">角度°<input type="number" id="rigOvRot" step="1" min="-180" max="180" value="0" style="width:52px;" /></label>
+              <button type="button" id="btnRigSaveOverrideTf" class="btn btn-sm btn-outline">保存对齐</button>
+              <span id="rigOvStatus" class="rig-ov-status">默认基础外观</span>
+            </div>
+          </div>
+
           <div id="rigQuickActions" class="btn-row" style="margin-bottom:8px; flex-wrap:wrap;"></div>
 
           <div id="rigPartsList" class="rig-parts-list">
@@ -758,7 +804,11 @@
             <div class="form-row" style="display:flex; flex-direction:column; justify-content:flex-end; gap:6px;">
               <label class="checkbox-inline" style="margin:0;">
                 <input type="checkbox" id="rigIncludeAnims" checked />
-                附带 idle / walk / attack 动画
+                附带 idle / walk / melee / ranged 动画
+              </label>
+              <label class="checkbox-inline" style="margin:0;">
+                <input type="checkbox" id="rigExportMultiview" />
+                导出三朝向可换装包 (PaperDoll + Builds)
               </label>
               <label class="checkbox-inline" style="margin:0;">
                 <input type="checkbox" id="rigDirectGodot" />

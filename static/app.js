@@ -50,6 +50,17 @@
       animSpeed: 1.0,
       testRotations: {},
       selectedPresetId: "",
+      flipPreview: false,
+      showGhost: true,
+      buildImgs: new Map(),
+      playtest: {
+        enabled: false,
+        x: 0,
+        y: 0,
+        keys: new Set(),
+        attackTimer: 0,
+        attackKind: "attack",
+      },
       maskEdit: {
         open: false,
         partId: null,
@@ -151,6 +162,14 @@
     state.rigEditor.zoom = 1.0;
     state.rigEditor.panX = 0;
     state.rigEditor.panY = 0;
+    state.rigEditor.buildImgs.clear();
+    if (state.rigEditor.playtest) {
+      state.rigEditor.playtest.enabled = false;
+      state.rigEditor.playtest.x = 0;
+      state.rigEditor.playtest.y = 0;
+      state.rigEditor.playtest.keys.clear();
+      state.rigEditor.playtest.attackTimer = 0;
+    }
     if (typeof closeRigPartMaskEditor === "function") closeRigPartMaskEditor();
   }
 
@@ -481,7 +500,35 @@
     requestAnimationFrame(animationTick);
 
     const rigTab = $("tab-step6");
-    if (rigTab && rigTab.classList.contains("active") && state.rigEditor.animMode !== "pose" && state.rigEditor.animPlaying) {
+    if (rigTab && rigTab.classList.contains("active") && state.rigEditor.playtest.enabled) {
+      const dt = state.rigEditor.lastFrameTs ? Math.min(0.05, (ts - state.rigEditor.lastFrameTs) / 1000) : 0.016;
+      state.rigEditor.lastFrameTs = ts;
+      const pt = state.rigEditor.playtest;
+      let vx = 0, vy = 0;
+      if (pt.keys.has("KeyA") || pt.keys.has("ArrowLeft")) vx -= 1;
+      if (pt.keys.has("KeyD") || pt.keys.has("ArrowRight")) vx += 1;
+      if (pt.keys.has("KeyW") || pt.keys.has("ArrowUp")) vy -= 1;
+      if (pt.keys.has("KeyS") || pt.keys.has("ArrowDown")) vy += 1;
+      const moving = vx !== 0 || vy !== 0;
+      if (moving) {
+        const inv = 1 / Math.hypot(vx, vy);
+        pt.x = Math.max(-140, Math.min(140, pt.x + vx * inv * 130 * dt));
+        pt.y = Math.max(-90, Math.min(90, pt.y + vy * inv * 100 * dt));
+        if (Math.abs(vy) > Math.abs(vx) * 1.15) {
+          switchLocalRigView(vy < 0 ? "back" : "front", false);
+        } else {
+          switchLocalRigView("side", vx < 0);
+        }
+      }
+      if (pt.attackTimer > 0) {
+        pt.attackTimer = Math.max(0, pt.attackTimer - dt);
+        state.rigEditor.animMode = pt.attackKind || "attack";
+      } else {
+        state.rigEditor.animMode = moving ? "walk" : "idle";
+      }
+      state.rigEditor.animTime += dt * (state.rigEditor.animSpeed || 1.0);
+      drawRigCanvas();
+    } else if (rigTab && rigTab.classList.contains("active") && state.rigEditor.animMode !== "pose" && state.rigEditor.animPlaying) {
       const dt = state.rigEditor.lastFrameTs ? Math.min(0.05, (ts - state.rigEditor.lastFrameTs) / 1000) : 0.016;
       state.rigEditor.animTime += dt * (state.rigEditor.animSpeed || 1.0);
       state.rigEditor.lastFrameTs = ts;
@@ -970,8 +1017,25 @@
     };
 
     window.addEventListener("keydown", (e) => {
-      if (!state.playtest.enabled) return;
       if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
+      const rigTab = $("tab-step6");
+      if (rigTab && rigTab.classList.contains("active") && state.rigEditor.playtest.enabled) {
+        if (["KeyW", "KeyA", "KeyS", "KeyD", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "KeyJ", "KeyK"].includes(e.code)) {
+          e.preventDefault();
+          state.rigEditor.playtest.keys.add(e.code);
+        }
+        if (e.code === "KeyJ") {
+          state.rigEditor.playtest.attackKind = "attack";
+          state.rigEditor.playtest.attackTimer = 0.64;
+          state.rigEditor.animTime = 0;
+        } else if (e.code === "KeyK") {
+          state.rigEditor.playtest.attackKind = "attack_ranged";
+          state.rigEditor.playtest.attackTimer = 0.42;
+          state.rigEditor.animTime = 0;
+        }
+        return;
+      }
+      if (!state.playtest.enabled) return;
       state.playtest.keys.add(e.code);
       if (e.code === "Space" && state.playtest.y >= 299) {
         e.preventDefault();
@@ -984,6 +1048,7 @@
     });
     window.addEventListener("keyup", (e) => {
       state.playtest.keys.delete(e.code);
+      if (state.rigEditor.playtest) state.rigEditor.playtest.keys.delete(e.code);
     });
 
     $("btnCloseMaskEditor").onclick = () => $("maskEditorCard").classList.add("hidden");
@@ -1222,7 +1287,10 @@ Unity / UE 提示：
     if (isRoot || n.includes("torso") || n.includes("pelvis") || n === "root") return "root";
     if (n.includes("chest") || n.includes("spine")) return "chest";
     if (n.includes("head")) return "head";
-    if (n.includes("cape") || n.includes("cloak")) return "cape";
+    if (n.includes("tail")) return "tail";
+    if (n.includes("hat") || n.includes("helmet")) return "hat";
+    if (n.includes("weapon") || n.includes("sword") || n.includes("gun")) return "weapon";
+    if (n.includes("cape") || n.includes("cloak") || n.includes("scabbard")) return "cape";
     if (n.includes("leg_l") || n.includes("thigh_l")) return (n.includes("lower") || n.includes("calf") || n.includes("shin")) ? "leg_l_lower" : "leg_l_upper";
     if (n.includes("leg_r") || n.includes("thigh_r")) return (n.includes("lower") || n.includes("calf") || n.includes("shin")) ? "leg_r_lower" : "leg_r_upper";
     if (n.includes("arm_front") || n.includes("hand_front")) return (n.includes("lower") || n.includes("forearm")) ? "arm_front_lower" : "arm_front_upper";
@@ -1254,6 +1322,7 @@ Unity / UE 提示：
   function evalRigAnim(mode, t, role, facing = "side_right", charH = 400, isSkinnedMesh = false) {
     if (!mode || mode === "pose") return { dx: 0, dy: 0, rot: 0 };
     const dir = facing === "side_left" ? -1 : 1;
+    const isCardinalFB = facing === "front" || facing === "back";
     const hRef = Math.max(60, Number(charH) || 400);
 
     if (mode === "idle") {
@@ -1279,23 +1348,46 @@ Unity / UE 提示：
           : [-0.10 * dir, -0.18 * dir, -0.24 * dir, -0.16 * dir, -0.10 * dir];
         return { dx: 0, dy: 0, rot: samplePiecewise(times, vals, t, dur, true) };
       }
-      if (role === "cape") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.06 * dir, 0.11 * dir, 0.06 * dir, 0], t, dur, true) };
+      if (role === "cape" || role === "tail") {
+        const amp = role === "tail" ? 0.14 : 0.11;
+        return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, amp * 0.55 * dir, amp * dir, -amp * 0.45 * dir, 0], t, dur, true) };
+      }
       return { dx: 0, dy: 0, rot: 0 };
     }
 
     if (mode === "walk") {
       const times = [0, 0.2, 0.4, 0.6, 0.8];
       const dur = 0.8;
-      const bounce = -0.020 * hRef;
+      const bounce = (isCardinalFB ? -0.028 : -0.020) * hRef;
       if (role === "root") {
         return {
           dx: 0,
           dy: samplePiecewise(times, [bounce, 0, bounce, 0, bounce], t, dur, true),
-          rot: samplePiecewise(times, [0.04 * dir, 0.07 * dir, 0.04 * dir, 0.07 * dir, 0.04 * dir], t, dur, true),
+          rot: samplePiecewise(
+            times,
+            isCardinalFB ? [-0.075, 0, 0.075, 0, -0.075] : [0.04 * dir, 0.07 * dir, 0.04 * dir, 0.07 * dir, 0.04 * dir],
+            t,
+            dur,
+            true
+          ),
         };
       }
       if (role === "chest") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.03 * dir, -0.02 * dir, 0.03 * dir, -0.02 * dir, 0.03 * dir], t, dur, true) };
-      if (role === "head") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.03 * dir, 0.03 * dir, -0.03 * dir, 0.03 * dir, -0.03 * dir], t, dur, true) };
+      if (role === "head") {
+        const hv = isCardinalFB ? [0.05, 0, -0.05, 0, 0.05] : [-0.03 * dir, 0.03 * dir, -0.03 * dir, 0.03 * dir, -0.03 * dir];
+        return { dx: 0, dy: 0, rot: samplePiecewise(times, hv, t, dur, true) };
+      }
+      if (role === "cape" || role === "tail") {
+        const tv = isSkinnedMesh ? [0.08 * dir, 0.20 * dir, -0.10 * dir, 0.20 * dir, 0.08 * dir] : [0.14 * dir, 0.26 * dir, -0.16 * dir, 0.26 * dir, 0.14 * dir];
+        return { dx: 0, dy: 0, rot: samplePiecewise(times, tv, t, dur, true) };
+      }
+      if (isCardinalFB) {
+        if (role === "leg_l_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.14, 0, 0.16, 0, -0.14], t, dur, true) };
+        if (role === "leg_r_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.16, 0, -0.14, 0, 0.16], t, dur, true) };
+        if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.16, 0, -0.16, 0, 0.16], t, dur, true) };
+        if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.16, 0, 0.16, 0, -0.16], t, dur, true) };
+        return { dx: 0, dy: 0, rot: 0 };
+      }
       if (isSkinnedMesh) {
         if (role === "leg_l_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.20 * dir, -0.04 * dir, -0.22 * dir, 0], t, dur, true) };
         if (role === "leg_l_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.03 * dir, 0.12 * dir, 0.26 * dir, 0.04 * dir, 0.03 * dir], t, dur, true) };
@@ -1305,7 +1397,6 @@ Unity / UE 提示：
         if (role === "arm_front_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.22 * dir, -0.40 * dir, -0.14 * dir, -0.06 * dir, -0.22 * dir], t, dur, true) };
         if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.18 * dir, 0, -0.20 * dir, 0], t, dur, true) };
         if (role === "arm_back_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.14 * dir, -0.06 * dir, -0.22 * dir, -0.40 * dir, -0.14 * dir], t, dur, true) };
-        if (role === "cape") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.08 * dir, 0.20 * dir, 0.10 * dir, 0.20 * dir, 0.08 * dir], t, dur, true) };
         return { dx: 0, dy: 0, rot: 0 };
       }
       if (role === "leg_l_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.28 * dir, -0.06 * dir, -0.30 * dir, 0], t, dur, true) };
@@ -1316,7 +1407,34 @@ Unity / UE 提示：
       if (role === "arm_front_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.36 * dir, -0.68 * dir, -0.24 * dir, -0.10 * dir, -0.36 * dir], t, dur, true) };
       if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.30 * dir, 0, -0.32 * dir, 0], t, dur, true) };
       if (role === "arm_back_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.24 * dir, -0.10 * dir, -0.36 * dir, -0.68 * dir, -0.24 * dir], t, dur, true) };
-      if (role === "cape") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.14 * dir, 0.26 * dir, 0.16 * dir, 0.26 * dir, 0.14 * dir], t, dur, true) };
+      return { dx: 0, dy: 0, rot: 0 };
+    }
+
+    if (mode === "attack_ranged") {
+      const times = [0, 0.07, 0.13, 0.22, 0.42];
+      const dur = 0.42;
+      const cycT = ((t % 0.62) + 0.62) % 0.62;
+      const aimA = isCardinalFB ? -0.65 : -1.22;
+      const kickA = isCardinalFB ? -0.95 : -1.56;
+      const frontLegUp = facing === "side_left" ? "leg_l_upper" : "leg_r_upper";
+      const backLegUp = facing === "side_left" ? "leg_r_upper" : "leg_l_upper";
+      if (role === "root") {
+        const dxScale = isCardinalFB ? 0.6 : 1.0;
+        return {
+          dx: samplePiecewise(times, [0, 0.010 * hRef * dir * dxScale, -0.036 * hRef * dir * dxScale, -0.020 * hRef * dir * dxScale, 0], cycT, dur, false),
+          dy: samplePiecewise(times, [0, 0.008 * hRef, 0.016 * hRef, 0.010 * hRef, 0], cycT, dur, false),
+          rot: samplePiecewise(times, [0, 0.03 * dir, -0.10 * dir, -0.05 * dir, 0], cycT, dur, false),
+        };
+      }
+      if (role === "chest") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.04 * dir, -0.11 * dir, -0.06 * dir, 0], cycT, dur, false) };
+      if (role === "head") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.03 * dir, 0.08 * dir, 0.04 * dir, 0], cycT, dur, false) };
+      if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, aimA * dir, kickA * dir, (aimA - 0.12) * dir, 0], cycT, dur, false) };
+      if (role === "arm_front_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.18 * dir, -0.45 * dir, -0.22 * dir, 0], cycT, dur, false) };
+      if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.55 * dir, -0.78 * dir, -0.48 * dir, 0], cycT, dur, false) };
+      if (role === "arm_back_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.42 * dir, -0.60 * dir, -0.35 * dir, 0], cycT, dur, false) };
+      if (role === frontLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.08 * dir, -0.16 * dir, -0.10 * dir, 0], cycT, dur, false) };
+      if (role === backLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.10 * dir, 0.22 * dir, 0.14 * dir, 0], cycT, dur, false) };
+      if (role === "cape" || role === "tail") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.06 * dir, -0.28 * dir, -0.14 * dir, 0], cycT, dur, false) };
       return { dx: 0, dy: 0, rot: 0 };
     }
 
@@ -1346,7 +1464,7 @@ Unity / UE 提示：
         if (role === frontLegLow) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.14 * dir, 0.22 * dir, 0.26 * dir, 0.30 * dir, 0.28 * dir, 0], cycT, dur, false) };
         if (role === backLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.08 * dir, 0.14 * dir, 0.18 * dir, 0.22 * dir, 0.20 * dir, 0], cycT, dur, false) };
         if (role === backLegLow) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.10 * dir, 0.16 * dir, 0.10 * dir, 0.08 * dir, 0.10 * dir, 0], cycT, dur, false) };
-        if (role === "cape") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.05 * dir, -0.10 * dir, 0.18 * dir, 0.34 * dir, 0.28 * dir, 0], cycT, dur, false) };
+        if (role === "cape" || role === "tail") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.05 * dir, -0.10 * dir, 0.18 * dir, 0.34 * dir, 0.28 * dir, 0], cycT, dur, false) };
         return { dx: 0, dy: 0, rot: 0 };
       }
       if (role === "root") {
@@ -1366,7 +1484,7 @@ Unity / UE 提示：
       if (role === frontLegLow) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.22 * dir, 0.36 * dir, 0.42 * dir, 0.48 * dir, 0.44 * dir, 0], cycT, dur, false) };
       if (role === backLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.12 * dir, 0.20 * dir, 0.25 * dir, 0.30 * dir, 0.28 * dir, 0], cycT, dur, false) };
       if (role === backLegLow) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.16 * dir, 0.26 * dir, 0.14 * dir, 0.10 * dir, 0.12 * dir, 0], cycT, dur, false) };
-      if (role === "cape") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.08 * dir, -0.15 * dir, 0.28 * dir, 0.54 * dir, 0.44 * dir, 0], cycT, dur, false) };
+      if (role === "cape" || role === "tail") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.08 * dir, -0.15 * dir, 0.28 * dir, 0.54 * dir, 0.44 * dir, 0], cycT, dur, false) };
       return { dx: 0, dy: 0, rot: 0 };
     }
     return { dx: 0, dy: 0, rot: 0 };
@@ -1514,7 +1632,7 @@ Unity / UE 提示：
   async function refreshRigPartsPrompt(copyToClipboard = false) {
     if (!$("rigPromptOutput")) return;
     const facingVal = $("rigFacing") ? $("rigFacing").value : "side_right";
-    const cameraView = facingVal === "front" ? "front_facing" : facingVal;
+    const cameraView = facingVal === "front" ? "front_facing" : (facingVal === "back" ? "back_facing" : facingVal);
     const data = await api("/api/prompts/character", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1606,6 +1724,103 @@ Unity / UE 提示：
     if (btnDel) btnDel.disabled = !hasPreset;
   }
 
+  function switchLocalRigView(viewKey, flipH = false) {
+    state.rigEditor.flipPreview = Boolean(flipH);
+    if ($("rigFlipPreview")) $("rigFlipPreview").checked = state.rigEditor.flipPreview;
+    const p = state.currentProject;
+    const rig = p && p.rig ? p.rig : null;
+    if (!rig || !rig.views) return;
+    const vd = rig.views[viewKey];
+    if (!vd || !vd.parts || vd.parts.length === 0) return;
+    if (rig.active_view !== viewKey) {
+      rig.active_view = viewKey;
+      rig.facing = vd.facing || (viewKey === "front" ? "front" : (viewKey === "back" ? "back" : "side_right"));
+      rig.sheet_size = vd.sheet_size || rig.sheet_size;
+      rig.parts = vd.parts;
+      rig.slots = vd.slots || [];
+      vd.parts.forEach((pt) => {
+        const key = `${p.id}:${pt.file}`;
+        if (!state.rigEditor.partImgs.has(key)) {
+          const img = new Image();
+          img.onload = () => drawRigCanvas();
+          img.src = fileUrl(p.id, pt.rel_path);
+          state.rigEditor.partImgs.set(key, img);
+        }
+      });
+      renderRigViewBar(rig);
+    }
+  }
+
+  function getActiveRigBuild(rig) {
+    if (!rig || !rig.active_build_id || !Array.isArray(rig.builds)) return null;
+    return rig.builds.find((b) => b.id === rig.active_build_id) || null;
+  }
+
+  function renderRigViewBar(rig) {
+    const views = (rig && rig.views) || {};
+    const activeView = (rig && rig.active_view) || "side";
+    document.querySelectorAll(".rig-view-tab").forEach((btn) => {
+      const vk = btn.dataset.rigView;
+      btn.classList.toggle("active", vk === activeView);
+      const dot = $(`rigViewDot_${vk}`);
+      if (dot) {
+        const ready = Boolean(views[vk] && views[vk].parts && views[vk].parts.length > 0);
+        dot.classList.toggle("ready", ready);
+      }
+    });
+    const multiviewChk = $("rigExportMultiview");
+    if (multiviewChk && !multiviewChk.dataset.userSet) {
+      const readyCount = ["front", "side", "back"].filter((vk) => views[vk] && views[vk].parts && views[vk].parts.length > 0).length;
+      multiviewChk.checked = readyCount >= 2;
+    }
+  }
+
+  function renderRigBuildsUI(rig) {
+    const sel = $("rigBuildSelect");
+    const symSel = $("rigBuildSymbol");
+    const statusEl = $("rigOvStatus");
+    const delBtn = $("btnRigDelBuild");
+    if (!sel) return;
+
+    const builds = (rig && rig.builds) || [];
+    const activeId = (rig && rig.active_build_id) || "";
+    sel.innerHTML = `<option value="">默认基础外观 (Base)</option>`;
+    builds.forEach((b) => {
+      const opt = document.createElement("option");
+      opt.value = b.id;
+      const cnt = Object.keys(b.overrides || {}).length;
+      opt.textContent = `${b.name} (${cnt}件替换)`;
+      if (b.id === activeId) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    if (delBtn) delBtn.disabled = !activeId;
+
+    const activeBuild = getActiveRigBuild(rig);
+    const av = (rig && rig.active_view) || "side";
+    const sym = symSel ? symSel.value : "swap_body";
+    const ov = activeBuild && activeBuild.overrides ? activeBuild.overrides[`${av}:${sym}`] : null;
+    if ($("rigOvX")) $("rigOvX").value = ov ? String(ov.offset_x || 0) : "0";
+    if ($("rigOvY")) $("rigOvY").value = ov ? String(ov.offset_y || 0) : "0";
+    if ($("rigOvScale")) $("rigOvScale").value = ov ? String(ov.scale || 1.0) : "1.0";
+    if ($("rigOvRot")) $("rigOvRot").value = ov ? String(ov.rot_deg || 0) : "0";
+    if (statusEl) {
+      if (!activeBuild) statusEl.textContent = "默认基础外观";
+      else if (ov) statusEl.textContent = `${av} · ${sym} 已替换 (${ov.width}×${ov.height})`;
+      else statusEl.textContent = `${av} · ${sym} 沿用基础`;
+    }
+    if (activeBuild && activeBuild.overrides && state.currentProject) {
+      Object.values(activeBuild.overrides).forEach((entry) => {
+        const key = `${state.currentProject.id}:${entry.file}`;
+        if (!state.rigEditor.buildImgs.has(key)) {
+          const im = new Image();
+          im.onload = () => drawRigCanvas();
+          im.src = fileUrl(state.currentProject.id, entry.rel_path);
+          state.rigEditor.buildImgs.set(key, im);
+        }
+      });
+    }
+  }
+
   function renderRigEditor() {
     updateRigDownloadRefLink();
     renderRigPresets();
@@ -1616,6 +1831,8 @@ Unity / UE 提示：
     const quickBar = $("rigQuickActions");
     const btnMeshMode = $("rigModeSwitchMesh");
     const btnPartsMode = $("rigModeSwitchParts");
+    renderRigViewBar(rig);
+    renderRigBuildsUI(rig);
 
     if (!rig || ((!rig.parts || rig.parts.length === 0) && !rig.skinned_mesh)) {
       if (badge) badge.textContent = "未生成";
@@ -1814,6 +2031,28 @@ Unity / UE 提示：
           drawRigCanvas();
         };
 
+        const symSel = document.createElement("select");
+        symSel.title = "换装插槽 (OverrideSymbol)";
+        symSel.style.maxWidth = "96px";
+        [
+          ["", "素体(不换)"],
+          ["swap_body", "swap_body"],
+          ["swap_hat", "swap_hat"],
+          ["swap_back", "swap_back"],
+          ["swap_weapon", "swap_weapon"],
+        ].forEach(([val, lbl]) => {
+          const o = document.createElement("option");
+          o.value = val;
+          o.textContent = lbl;
+          if ((pt.symbol || "") === val) o.selected = true;
+          symSel.appendChild(o);
+        });
+        symSel.onclick = (e) => e.stopPropagation();
+        symSel.onchange = (e) => {
+          pt.symbol = e.target.value;
+          drawRigCanvas();
+        };
+
         const maskBtn = document.createElement("button");
         maskBtn.className = "btn btn-sm btn-outline";
         maskBtn.textContent = "修遮罩";
@@ -1827,6 +2066,7 @@ Unity / UE 提示：
 
         row.appendChild(thumb);
         row.appendChild(nameInp);
+        row.appendChild(symSel);
         row.appendChild(parentSel);
         row.appendChild(zInp);
         row.appendChild(rotInp);
@@ -2275,6 +2515,15 @@ Unity / UE 提示：
     };
 
     const xforms = computeRigTransforms(parts, animMode, t, facing, testRots, contentH, false);
+    const activeBuild = getActiveRigBuild(rig);
+    const activeView = rig.active_view || (facing === "front" ? "front" : (facing === "back" ? "back" : "side"));
+    const showGhost = Boolean(state.rigEditor.showGhost && activeBuild && animMode === "pose");
+    const flipX = Boolean(state.rigEditor.flipPreview);
+    const playOffX = state.rigEditor.playtest && state.rigEditor.playtest.enabled ? state.rigEditor.playtest.x : 0;
+    const playOffY = state.rigEditor.playtest && state.rigEditor.playtest.enabled ? state.rigEditor.playtest.y : 0;
+    const anchorCenterX = rootPt ? rootPt.pos_x : (w * 0.5 - ox) / Math.max(0.001, scale);
+    const effOx = ox + playOffX;
+    const effOy = oy + playOffY;
 
     sorted.forEach((pt) => {
       const img = state.rigEditor.partImgs.get(`${p.id}:${pt.file}`);
@@ -2282,15 +2531,41 @@ Unity / UE 提示：
       if (!xf) return;
       const off = explodeOffset(pt);
       const M = xf.M;
+      const sym = (pt.symbol || "").trim();
+      const ov = activeBuild && sym && activeBuild.overrides ? activeBuild.overrides[`${activeView}:${sym}`] : null;
+      const ovImg = ov ? state.rigEditor.buildImgs.get(`${p.id}:${ov.file}`) : null;
 
       ctx.save();
-      ctx.setTransform(scale, 0, 0, scale, ox + off.dx * scale, oy + off.dy * scale);
+      if (flipX) {
+        const mirrorCx = effOx + anchorCenterX * scale;
+        ctx.translate(mirrorCx, 0);
+        ctx.scale(-1, 1);
+        ctx.translate(-mirrorCx, 0);
+      }
+      ctx.transform(scale, 0, 0, scale, effOx + off.dx * scale, effOy + off.dy * scale);
       ctx.transform(M[0], M[1], M[2], M[3], M[4], M[5]);
       const restRad = ((Number(pt.rest_rot_deg) || 0) * Math.PI) / 180;
       if (restRad) ctx.rotate(restRad);
-      if (img && img.complete && img.naturalWidth) {
+
+      if (ov && ovImg && ovImg.complete && ovImg.naturalWidth) {
+        if (showGhost && img && img.complete && img.naturalWidth) {
+          ctx.save();
+          ctx.globalAlpha = 0.28;
+          ctx.drawImage(img, -pt.pivot_x, -pt.pivot_y, pt.width, pt.height);
+          ctx.restore();
+        }
+        ctx.save();
+        ctx.translate(pt.width * 0.5 - pt.pivot_x + (Number(ov.offset_x) || 0), pt.height * 0.5 - pt.pivot_y + (Number(ov.offset_y) || 0));
+        const ovRot = ((Number(ov.rot_deg) || 0) * Math.PI) / 180;
+        if (ovRot) ctx.rotate(ovRot);
+        const ovScale = Math.max(0.1, Number(ov.scale) || 1.0);
+        ctx.scale(ovScale, ovScale);
+        ctx.drawImage(ovImg, -ovImg.naturalWidth * 0.5, -ovImg.naturalHeight * 0.5);
+        ctx.restore();
+      } else if (img && img.complete && img.naturalWidth) {
         ctx.drawImage(img, -pt.pivot_x, -pt.pivot_y, pt.width, pt.height);
       }
+
       if (showBones && state.rigEditor.selectedKind === "part" && state.rigEditor.selectedId === pt.id) {
         ctx.strokeStyle = "#4cc2ff";
         ctx.lineWidth = 1.5 / Math.max(0.2, scale);
@@ -2299,14 +2574,31 @@ Unity / UE 提示：
       ctx.restore();
     });
 
+    if (state.rigEditor.playtest && state.rigEditor.playtest.enabled) {
+      ctx.save();
+      ctx.fillStyle = "rgba(15, 23, 42, 0.78)";
+      ctx.fillRect(12, 12, 340, 28);
+      ctx.fillStyle = "#34d399";
+      ctx.font = "12px sans-serif";
+      const skinTxt = activeBuild ? ` | 皮肤: ${activeBuild.name}` : "";
+      ctx.fillText(`试玩中: W/A/S/D 移动 · J 近战 · K 射击 | 视角: ${activeView}${flipX ? "(镜像)" : ""}${skinTxt}`, 20, 30);
+      ctx.restore();
+    }
+
     if (showBones) {
+      const mirrorCx = effOx + anchorCenterX * scale;
+      const toCanvasX = (worldX) => {
+        const raw = effOx + worldX * scale;
+        return flipX ? (2 * mirrorCx - raw) : raw;
+      };
+      const toCanvasY = (worldY) => effOy + worldY * scale;
       const byId = new Map(parts.map((x) => [x.id, x]));
       parts.forEach((pt) => {
         const xf = xforms.get(pt.id);
         if (!xf) return;
         const off = explodeOffset(pt);
-        const cx = ox + (xf.worldPos[0] + off.dx) * scale;
-        const cy = oy + (xf.worldPos[1] + off.dy) * scale;
+        const cx = toCanvasX(xf.worldPos[0] + off.dx);
+        const cy = toCanvasY(xf.worldPos[1] + off.dy);
         const isSel = state.rigEditor.selectedKind === "part" && state.rigEditor.selectedId === pt.id;
 
         if (pt.parent_id && byId.has(pt.parent_id)) {
@@ -2316,8 +2608,8 @@ Unity / UE 提示：
           if (pXf) {
             drawBoneGizmo(
               ctx,
-              ox + (pXf.worldPos[0] + pOff.dx) * scale,
-              oy + (pXf.worldPos[1] + pOff.dy) * scale,
+              toCanvasX(pXf.worldPos[0] + pOff.dx),
+              toCanvasY(pXf.worldPos[1] + pOff.dy),
               cx,
               cy,
               isSel
@@ -2336,8 +2628,8 @@ Unity / UE 提示：
         const pXf = par ? xforms.get(par.id) : null;
         const pOff = par ? explodeOffset(par) : { dx: 0, dy: 0 };
         const [wx, wy] = pXf ? applyMat2D(pXf.S, sl.pos_x, sl.pos_y) : [sl.pos_x, sl.pos_y];
-        const sx = ox + (wx + pOff.dx) * scale;
-        const sy = oy + (wy + pOff.dy) * scale;
+        const sx = toCanvasX(wx + pOff.dx);
+        const sy = toCanvasY(wy + pOff.dy);
         const isSel = state.rigEditor.selectedKind === "slot" && state.rigEditor.selectedId === sl.name;
         ctx.strokeStyle = isSel ? "#ffffff" : "#22d3ee";
         ctx.lineWidth = isSel ? 2.5 : 2;
@@ -2525,6 +2817,246 @@ Unity / UE 提示：
   }
 
   function wireRigEvents() {
+    document.querySelectorAll(".rig-view-tab").forEach((btn) => {
+      btn.onclick = async () => {
+        const p = state.currentProject;
+        if (!p) return;
+        const targetView = btn.dataset.rigView;
+        const curRig = p.rig || {};
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(p.id)}/rig/switch-view`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              view: targetView,
+              parts: curRig.parts || [],
+              slots: curRig.slots || [],
+              facing: curRig.facing || "side_right",
+            }),
+          });
+          state.currentProject = res.project;
+          state.rigEditor.selectedId = null;
+          state.rigEditor.testRotations = {};
+          state.rigEditor.flipPreview = false;
+          if ($("rigFlipPreview")) $("rigFlipPreview").checked = false;
+          renderRigEditor();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+    });
+
+    if ($("btnRigSliceTurnaround") && $("rigTurnaroundInput")) {
+      $("btnRigSliceTurnaround").onclick = () => $("rigTurnaroundInput").click();
+      $("rigTurnaroundInput").onchange = async (e) => {
+        const f = e.target.files[0];
+        if (!f || !state.currentProject) return;
+        const fd = new FormData();
+        fd.append("image", f);
+        fd.append("mode", $("rigSliceMode") ? $("rigSliceMode").value : "hybrid");
+        fd.append("split_strategy", "whole_body");
+        fd.append("neck_ratio", String((Number($("rigNeckRatio") ? $("rigNeckRatio").value : 40) || 40) / 100));
+        fd.append("hip_ratio", String((Number($("rigHipRatio") ? $("rigHipRatio").value : 69) || 69) / 100));
+        toast("正在拆解三视图 (FRONT / SIDE / BACK)…");
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(state.currentProject.id)}/rig/slice-turnaround`, {
+            method: "POST",
+            body: fd,
+          });
+          state.currentProject = res.project;
+          state.rigEditor.partImgs.clear();
+          state.rigEditor.selectedId = null;
+          renderRigEditor();
+          toast("三视图自动切分完成！可点击上方 FRONT / SIDE / BACK 切换检查或点「W/A/S/D 试玩」");
+        } catch (err) {
+          toast(err.message, true);
+        } finally {
+          e.target.value = "";
+        }
+      };
+    }
+
+    if ($("rigFlipPreview")) {
+      $("rigFlipPreview").onchange = (e) => {
+        state.rigEditor.flipPreview = Boolean(e.target.checked);
+        drawRigCanvas();
+      };
+    }
+    if ($("rigShowGhost")) {
+      $("rigShowGhost").onchange = (e) => {
+        state.rigEditor.showGhost = Boolean(e.target.checked);
+        drawRigCanvas();
+      };
+    }
+    if ($("rigExportMultiview")) {
+      $("rigExportMultiview").onchange = (e) => {
+        e.target.dataset.userSet = "1";
+      };
+    }
+    if ($("btnRigPlaytest")) {
+      $("btnRigPlaytest").onclick = () => {
+        const pt = state.rigEditor.playtest;
+        pt.enabled = !pt.enabled;
+        pt.x = 0;
+        pt.y = 0;
+        pt.keys.clear();
+        pt.attackTimer = 0;
+        $("btnRigPlaytest").classList.toggle("active", pt.enabled);
+        $("btnRigPlaytest").textContent = pt.enabled ? "退出试玩" : "W/A/S/D 试玩";
+        if (!pt.enabled) {
+          state.rigEditor.animMode = "pose";
+          if ($("rigAnimMode")) $("rigAnimMode").value = "pose";
+          switchLocalRigView((state.currentProject && state.currentProject.rig && state.currentProject.rig.active_view) || "side", false);
+        } else {
+          toast("试玩已开启：按 W/A/S/D 切换朝向并移动，J 近战挥砍，K 远程射击");
+        }
+        drawRigCanvas();
+      };
+    }
+
+    if ($("rigBuildSelect")) {
+      $("rigBuildSelect").onchange = async (e) => {
+        if (!state.currentProject) return;
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(state.currentProject.id)}/rig/active-build`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ build_id: e.target.value }),
+          });
+          state.currentProject = res.project;
+          renderRigEditor();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+    }
+    if ($("rigBuildSymbol")) {
+      $("rigBuildSymbol").onchange = () => renderRigBuildsUI(state.currentProject && state.currentProject.rig);
+    }
+    if ($("btnRigNewBuild")) {
+      $("btnRigNewBuild").onclick = async () => {
+        if (!state.currentProject) return;
+        const name = window.prompt("请输入新皮肤包名称（如：beer_barrel_armor）：", "skin_01");
+        if (!name || !name.trim()) return;
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(state.currentProject.id)}/rig/builds`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name: name.trim() }),
+          });
+          state.currentProject = res.project;
+          renderRigEditor();
+          toast(`已创建皮肤包「${res.build.name}」`);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+    }
+    if ($("btnRigDelBuild")) {
+      $("btnRigDelBuild").onclick = async () => {
+        const rig = state.currentProject && state.currentProject.rig;
+        const bid = rig && rig.active_build_id;
+        if (!state.currentProject || !bid) return;
+        if (!window.confirm("确定删除当前选中的换装皮肤包吗？")) return;
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(state.currentProject.id)}/rig/builds/${encodeURIComponent(bid)}`, {
+            method: "DELETE",
+          });
+          state.currentProject = res.project;
+          renderRigEditor();
+          toast("已删除皮肤包");
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+    }
+    if ($("btnRigUploadOverride")) {
+      $("btnRigUploadOverride").onclick = async () => {
+        const p = state.currentProject;
+        const rig = p && p.rig;
+        const bid = rig && rig.active_build_id;
+        if (!p || !bid) {
+          toast("请先点「+ 新建皮肤包」或选择一个非默认皮肤包", true);
+          return;
+        }
+        const f = $("rigBuildOverrideFile") && $("rigBuildOverrideFile").files[0];
+        if (!f) {
+          toast("请先选择要替换的装备/部件图片", true);
+          return;
+        }
+        const sym = $("rigBuildSymbol") ? $("rigBuildSymbol").value : "swap_body";
+        const av = (rig && rig.active_view) || "side";
+        const fd = new FormData();
+        fd.append("image", f);
+        fd.append("view", av);
+        fd.append("symbol", sym);
+        fd.append("mode", $("rigSliceMode") ? $("rigSliceMode").value : "hybrid");
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(p.id)}/rig/builds/${encodeURIComponent(bid)}/override`, {
+            method: "POST",
+            body: fd,
+          });
+          state.currentProject = res.project;
+          state.rigEditor.buildImgs.delete(`${p.id}:${res.override.file}`);
+          renderRigEditor();
+          toast(`已在 ${av} 视角替换「${sym}」，可开启「叠影对齐」微调位置`);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+    }
+    if ($("btnRigSaveOverrideTf")) {
+      $("btnRigSaveOverrideTf").onclick = async () => {
+        const p = state.currentProject;
+        const rig = p && p.rig;
+        const bid = rig && rig.active_build_id;
+        if (!p || !bid) return;
+        const sym = $("rigBuildSymbol") ? $("rigBuildSymbol").value : "swap_body";
+        const av = (rig && rig.active_view) || "side";
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(p.id)}/rig/builds/${encodeURIComponent(bid)}/transform`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              view: av,
+              symbol: sym,
+              offset_x: Number($("rigOvX") ? $("rigOvX").value : 0) || 0,
+              offset_y: Number($("rigOvY") ? $("rigOvY").value : 0) || 0,
+              scale: Number($("rigOvScale") ? $("rigOvScale").value : 1) || 1.0,
+              rot_deg: Number($("rigOvRot") ? $("rigOvRot").value : 0) || 0,
+            }),
+          });
+          state.currentProject = res.project;
+          renderRigEditor();
+          toast(`已保存 ${av}:${sym} 对齐参数`);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+    }
+    if ($("btnRigRemoveOverride")) {
+      $("btnRigRemoveOverride").onclick = async () => {
+        const p = state.currentProject;
+        const rig = p && p.rig;
+        const bid = rig && rig.active_build_id;
+        if (!p || !bid) return;
+        const sym = $("rigBuildSymbol") ? $("rigBuildSymbol").value : "swap_body";
+        const av = (rig && rig.active_view) || "side";
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(p.id)}/rig/builds/${encodeURIComponent(bid)}/transform`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ view: av, symbol: sym, remove: true }),
+          });
+          state.currentProject = res.project;
+          renderRigEditor();
+          toast(`已移除 ${av}:${sym} 替换贴图`);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+    }
+
     if ($("btnRigGenCopyPrompt")) {
       $("btnRigGenCopyPrompt").onclick = () => refreshRigPartsPrompt(true).catch((err) => toast(err.message, true));
     }
@@ -3107,13 +3639,15 @@ Unity / UE 提示：
       try {
         await $("btnSaveRig").onclick();
         const rig = state.currentProject.rig;
+        const activeMode = getActiveRigMode(rig);
+        const wantMultiview = Boolean($("rigExportMultiview") && $("rigExportMultiview").checked) && activeMode === "parts";
         const res = await api(`/api/projects/${encodeURIComponent(state.currentProject.id)}/rig/export`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             godot_res_dir: $("rigGodotResDir").value.trim() || "res://assets/rigs",
             direct_write_godot: $("rigDirectGodot").checked,
-            export_mode: getActiveRigMode(rig),
+            export_mode: wantMultiview ? "multiview" : activeMode,
             include_animations: $("rigIncludeAnims") ? $("rigIncludeAnims").checked : true,
           }),
         });
@@ -3121,7 +3655,9 @@ Unity / UE 提示：
         const syncMsg = (m.written_to_godot && m.written_to_godot.length)
           ? ` · 已直写 Godot (${m.written_to_godot.length} 个文件)`
           : "";
-        const modeLabel = m.export_mode === "skinned_mesh" ? "Polygon2D 软蒙皮" : "Skeleton2D 刚体拆件";
+        const modeLabel = m.export_mode === "skinned_mesh"
+          ? "Polygon2D 软蒙皮"
+          : (m.export_mode === "multiview" ? "三朝向 PaperDoll + Builds" : "Skeleton2D 刚体拆件");
         $("rigExportResult").innerHTML = `导出成功 (${modeLabel})：<b>${m.tscn_file}</b>${syncMsg} · <a class="btn btn-sm btn-primary" href="${res.download_url}" download="${res.filename}">下载 ${res.filename}</a>`;
         toast("Godot 4 骨骼场景 (.tscn) 导出成功！");
       } catch (err) {

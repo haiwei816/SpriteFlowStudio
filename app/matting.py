@@ -992,7 +992,7 @@ def decompose_whole_character(
     leg_r_cx = int(round((leg_split_x + min(bx + bw, core_r)) * 0.5))
     shoulder_y = neck_y + max(6, int(0.12 * (hip_y - neck_y)))
 
-    if facing == "front":
+    if facing in ("front", "back"):
         specs = [
             {
                 "name": "torso",
@@ -1399,3 +1399,61 @@ def reapply_rig_part_mask(
         "width": w,
         "height": h,
     }
+
+
+def split_turnaround_sheet(image_bytes: bytes) -> dict[str, bytes]:
+    """Split a horizontal 3-view turnaround sheet (FRONT | SIDE | BACK) into 3 equal-height PNG byte payloads."""
+    pil_src = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+    w, h = pil_src.size
+    if w < 12 or h < 4:
+        raise ValueError("三视图尺寸过小，无法拆分为前/侧/背三个朝向")
+
+    x1 = w // 3
+    x2 = (w * 2) // 3
+    slices = {
+        "front": pil_src.crop((0, 0, x1, h)),
+        "side": pil_src.crop((x1, 0, x2, h)),
+        "back": pil_src.crop((x2, 0, w, h)),
+    }
+    out: dict[str, bytes] = {}
+    for key, crop_img in slices.items():
+        buf = io.BytesIO()
+        crop_img.save(buf, format="PNG")
+        out[key] = buf.getvalue()
+    return out
+
+
+def extract_build_override_sprite(
+    image_bytes: bytes,
+    mode: str = "hybrid",
+    key_color: str = "auto",
+    padding: int = 4,
+) -> tuple[bytes, int, int]:
+    """Matte (if opaque) and tight-crop an uploaded equipment/skin override sprite to PNG bytes."""
+    pil_src = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+    arr_rgba = np.array(pil_src)
+    alpha_existing = arr_rgba[:, :, 3]
+    has_alpha = float(np.mean(alpha_existing < 240)) > 0.08 and float(np.mean(alpha_existing > 20)) > 0.02
+
+    if has_alpha:
+        rgba_img = pil_src
+        alpha = alpha_existing
+    else:
+        bgr = cv2.cvtColor(arr_rgba[:, :, :3], cv2.COLOR_RGB2BGR)
+        rgba_img, alpha, _ = matte_frame_bgr(
+            bgr,
+            mode=mode,
+            ai_model=DEFAULT_AI_MODEL,
+            key_color=key_color,
+            chroma_sensitivity=0.45,
+            chroma_softness=0.18,
+            despill_strength=0.85,
+            erode_px=0,
+            denoise_specks=True,
+        )
+
+    cropped = _tight_crop_part(rgba_img, alpha, padding=padding)
+    final_img = cropped[0] if cropped is not None else rgba_img
+    buf = io.BytesIO()
+    final_img.save(buf, format="PNG")
+    return buf.getvalue(), final_img.width, final_img.height

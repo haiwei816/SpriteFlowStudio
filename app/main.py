@@ -37,11 +37,13 @@ from .exporters import (
 )
 from .matting import (
     extract_and_matte_video,
+    extract_build_override_sprite,
     inspect_video,
     process_static_asset,
     reapply_mask_edit,
     reapply_rig_part_mask,
     slice_parts_sheet,
+    split_turnaround_sheet,
 )
 from .preprocessor import build_character_image_prompt, build_prompt_bundle, preprocess_reference
 from .providers import PROVIDER_REGISTRY, GeminiImageProvider, VideoGenRequest, list_providers
@@ -197,6 +199,32 @@ class RigExportBody(BaseModel):
     godot_project_dir: str = ""
     export_mode: str = "auto"
     include_animations: bool = True
+
+
+class RigSwitchViewBody(BaseModel):
+    view: str
+    parts: list[dict[str, Any]] | None = None
+    slots: list[dict[str, Any]] | None = None
+    facing: str | None = None
+
+
+class RigBuildCreateBody(BaseModel):
+    name: str
+    build_id: str | None = None
+
+
+class RigBuildTransformBody(BaseModel):
+    view: str = "side"
+    symbol: str = "swap_body"
+    offset_x: float = 0.0
+    offset_y: float = 0.0
+    scale: float = 1.0
+    rot_deg: float = 0.0
+    remove: bool = False
+
+
+class RigActiveBuildBody(BaseModel):
+    build_id: str = ""
 
 
 class GameAssetSelectBody(BaseModel):
@@ -886,71 +914,100 @@ async def api_static_batch(
     }
 
 
-@app.post("/api/projects/{project_id}/rig/slice")
-async def api_rig_slice(
+def _facing_to_view_key(facing: str) -> str:
+    f = (facing or "").strip().lower()
+    if f == "front":
+        return "front"
+    if f == "back":
+        return "back"
+    return "side"
+
+
+def _default_symbol_for_part_name(name: str) -> str:
+    n = (name or "").strip().lower()
+    if n in ("swap_hat", "swap_body", "swap_back", "swap_weapon"):
+        return n
+    if "hat" in n or "helmet" in n or "crown" in n:
+        return "swap_hat"
+    if "weapon" in n or "sword" in n or "gun" in n or "staff" in n:
+        return "swap_weapon"
+    if "cape" in n or "cloak" in n or "scabbard" in n or "backpack" in n:
+        return "swap_back"
+    return ""
+
+
+def _ensure_rig_views(rig: dict[str, Any]) -> dict[str, Any]:
+    rig.setdefault("builds", [])
+    rig.setdefault("active_build_id", "")
+    views = rig.setdefault("views", {})
+    if not views and (rig.get("parts") or rig.get("slots")):
+        vk = _facing_to_view_key(rig.get("facing", "side_right"))
+        views[vk] = {
+            "facing": rig.get("facing", "side_right"),
+            "sheet_size": copy.deepcopy(rig.get("sheet_size", [1024, 1024])),
+            "parts": copy.deepcopy(rig.get("parts", [])),
+            "slots": copy.deepcopy(rig.get("slots", [])),
+        }
+        rig["active_view"] = vk
+    if not rig.get("active_view"):
+        rig["active_view"] = _facing_to_view_key(rig.get("facing", "side_right"))
+    return rig
+
+
+def _mirror_active_view(rig: dict[str, Any]) -> None:
+    _ensure_rig_views(rig)
+    av = rig.get("active_view") or "side"
+    vd = (rig.get("views") or {}).get(av) or {}
+    default_facing = "front" if av == "front" else ("back" if av == "back" else "side_right")
+    rig["facing"] = vd.get("facing", default_facing)
+    rig["sheet_size"] = copy.deepcopy(vd.get("sheet_size", rig.get("sheet_size", [1024, 1024])))
+    rig["parts"] = copy.deepcopy(vd.get("parts", []))
+    rig["slots"] = copy.deepcopy(vd.get("slots", []))
+
+
+async def _slice_single_view_into_rig(
     project_id: str,
-    image: UploadFile | None = File(None),
-    use_existing_image: bool = Form(False),
-    mode: str = Form("chroma"),
-    key_color: str = Form("auto"),
-    min_area: int = Form(250),
-    padding: int = Form(4),
-    denoise_specks: bool = Form(False),
-    erode_px: int = Form(0),
-    split_strategy: str = Form("auto"),
-    facing: str = Form("side_right"),
-    neck_ratio: float = Form(0.40),
-    hip_ratio: float = Form(0.69),
-    mesh_density: int = Form(18),
-    weight_falloff: float = Form(2.8),
+    proj: dict[str, Any],
+    raw_bytes: bytes,
+    *,
+    mode: str,
+    key_color: str,
+    min_area: int,
+    padding: int,
+    denoise_specks: bool,
+    erode_px: int,
+    split_strategy: str,
+    facing: str,
+    neck_ratio: float,
+    hip_ratio: float,
+    mesh_density: int,
+    weight_falloff: float,
+    view_key_override: str | None = None,
 ) -> dict[str, Any]:
-    try:
-        proj = get_project(project_id)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    view_key = view_key_override or _facing_to_view_key(facing)
+    view_sheet_path = project_file_path(project_id, f"rig/parts_sheet_{view_key}.png")
+    view_sheet_path.parent.mkdir(parents=True, exist_ok=True)
+    view_sheet_path.write_bytes(raw_bytes)
+    legacy_sheet_path = project_file_path(project_id, "rig/parts_sheet.png")
+    legacy_sheet_path.write_bytes(raw_bytes)
 
-    sheet_path = project_file_path(project_id, "rig/parts_sheet.png")
-    if image is not None:
-        raw_bytes = await image.read()
-        sheet_path.parent.mkdir(parents=True, exist_ok=True)
-        sheet_path.write_bytes(raw_bytes)
-    elif use_existing_image:
-        candidates = [sheet_path]
-        if proj.get("raw_reference"):
-            candidates.append(project_file_path(project_id, proj["raw_reference"]))
-        if proj.get("preprocessed_reference"):
-            candidates.append(project_file_path(project_id, proj["preprocessed_reference"]))
-        chosen = next((cp for cp in candidates if cp.exists() and cp.is_file()), None)
-        if chosen is None:
-            raise HTTPException(status_code=400, detail="当前项目还没有可用的立绘或拆件图，请先上传图片")
-        raw_bytes = chosen.read_bytes()
-        if chosen != sheet_path:
-            sheet_path.parent.mkdir(parents=True, exist_ok=True)
-            sheet_path.write_bytes(raw_bytes)
-    else:
-        raise HTTPException(status_code=400, detail="请先上传角色立绘或拆件图")
-
-    prev_rig = proj.get("rig") or {}
+    prev_rig = _ensure_rig_views(copy.deepcopy(proj.get("rig") or {}))
 
     if split_strategy == "skinned_mesh":
-        try:
-            char_img, skinned_mesh, slots, (sw, sh) = await asyncio.to_thread(
-                build_skinned_mesh_rig,
-                raw_bytes,
-                mode=mode,
-                key_color=key_color,
-                despill_strength=0.90,
-                erode_px=erode_px,
-                denoise_specks=denoise_specks,
-                facing=facing,
-                neck_ratio=neck_ratio,
-                hip_ratio=hip_ratio,
-                mesh_density=mesh_density,
-                weight_falloff=weight_falloff,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
+        char_img, skinned_mesh, slots, (sw, sh) = await asyncio.to_thread(
+            build_skinned_mesh_rig,
+            raw_bytes,
+            mode=mode,
+            key_color=key_color,
+            despill_strength=0.90,
+            erode_px=erode_px,
+            denoise_specks=denoise_specks,
+            facing=facing,
+            neck_ratio=neck_ratio,
+            hip_ratio=hip_ratio,
+            mesh_density=mesh_density,
+            weight_falloff=weight_falloff,
+        )
         matte_path = project_file_path(project_id, "rig/character_matte.png")
         matte_path.parent.mkdir(parents=True, exist_ok=True)
         char_img.save(matte_path)
@@ -959,18 +1016,23 @@ async def api_rig_slice(
             "sheet_size": [sw, sh],
             "rig_mode": "skinned_mesh",
             "facing": facing,
+            "active_view": view_key,
+            "views": prev_rig.get("views", {}),
             "parts": prev_rig.get("parts", []),
             "slots": slots,
             "skinned_mesh": skinned_mesh,
-            "presets": copy.deepcopy(prev_rig.get("presets", [])),
+            "presets": prev_rig.get("presets", []),
+            "builds": prev_rig.get("builds", []),
+            "active_build_id": prev_rig.get("active_build_id", ""),
         }
         proj["rig"] = rig_data
-        save_project(proj)
-        return {"project": proj, "rig": rig_data}
+        return rig_data
 
     parts_dir = project_file_path(project_id, "rig/parts")
     parts_dir.mkdir(parents=True, exist_ok=True)
-    for old in parts_dir.glob("*.png"):
+    for old in parts_dir.glob(f"{view_key}_*.png"):
+        old.unlink()
+    for old in parts_dir.glob("part_*.png"):
         old.unlink()
 
     parts_raw, (sw, sh) = await asyncio.to_thread(
@@ -988,13 +1050,13 @@ async def api_rig_slice(
         erode_px=erode_px,
     )
     if not parts_raw:
-        raise HTTPException(status_code=400, detail="未检测到有效的独立拆件，请检查背景抠图参数或 min_area 阈值")
+        raise ValueError("未检测到有效的独立拆件，请检查背景抠图参数或 min_area 阈值")
 
     parts_meta: list[dict[str, Any]] = []
     for p in parts_raw:
-        fname = f"{p['id']}_{p['name']}.png"
-        src_fname = f"{p['id']}_src.png"
-        mask_fname = f"{p['id']}_mask.png"
+        fname = f"{view_key}_{p['id']}_{p['name']}.png"
+        src_fname = f"{view_key}_{p['id']}_src.png"
+        mask_fname = f"{view_key}_{p['id']}_mask.png"
         p["image"].save(parts_dir / fname)
         if p.get("source_image") is not None:
             p["source_image"].save(parts_dir / src_fname)
@@ -1004,6 +1066,7 @@ async def api_rig_slice(
             {
                 "id": p["id"],
                 "name": p["name"],
+                "symbol": p.get("symbol") or _default_symbol_for_part_name(p["name"]),
                 "file": fname,
                 "rel_path": f"rig/parts/{fname}",
                 "source_file": src_fname,
@@ -1032,18 +1095,352 @@ async def api_rig_slice(
     else:
         wpn_slot = {"name": "weapon_slot", "parent_id": root_id, "pos_x": round(float(root_part["pos_x"]) + 48.0, 1), "pos_y": round(float(root_part["pos_y"]), 1)}
     fl_slot = {"name": "flask_slot", "parent_id": root_id, "pos_x": round(float(root_part["pos_x"]) - 28.0, 1), "pos_y": round(float(root_part["pos_y"]) + 16.0, 1)}
+
+    views = prev_rig.get("views", {})
+    views[view_key] = {
+        "facing": facing,
+        "sheet_size": [sw, sh],
+        "parts": parts_meta,
+        "slots": [wpn_slot, fl_slot],
+    }
+
     rig_data = {
         "sheet_size": [sw, sh],
         "rig_mode": "parts",
         "facing": facing,
+        "active_view": view_key,
+        "views": views,
         "parts": parts_meta,
         "slots": [wpn_slot, fl_slot],
         "skinned_mesh": prev_rig.get("skinned_mesh"),
-        "presets": copy.deepcopy(prev_rig.get("presets", [])),
+        "presets": prev_rig.get("presets", []),
+        "builds": prev_rig.get("builds", []),
+        "active_build_id": prev_rig.get("active_build_id", ""),
     }
+    proj["rig"] = rig_data
+    return rig_data
+
+
+@app.post("/api/projects/{project_id}/rig/slice")
+async def api_rig_slice(
+    project_id: str,
+    image: UploadFile | None = File(None),
+    use_existing_image: bool = Form(False),
+    mode: str = Form("chroma"),
+    key_color: str = Form("auto"),
+    min_area: int = Form(250),
+    padding: int = Form(4),
+    denoise_specks: bool = Form(False),
+    erode_px: int = Form(0),
+    split_strategy: str = Form("auto"),
+    facing: str = Form("side_right"),
+    neck_ratio: float = Form(0.40),
+    hip_ratio: float = Form(0.69),
+    mesh_density: int = Form(18),
+    weight_falloff: float = Form(2.8),
+) -> dict[str, Any]:
+    try:
+        proj = get_project(project_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    view_key = _facing_to_view_key(facing)
+    view_sheet_path = project_file_path(project_id, f"rig/parts_sheet_{view_key}.png")
+    sheet_path = project_file_path(project_id, "rig/parts_sheet.png")
+    if image is not None:
+        raw_bytes = await image.read()
+    elif use_existing_image:
+        candidates = [view_sheet_path, sheet_path]
+        if proj.get("raw_reference"):
+            candidates.append(project_file_path(project_id, proj["raw_reference"]))
+        if proj.get("preprocessed_reference"):
+            candidates.append(project_file_path(project_id, proj["preprocessed_reference"]))
+        chosen = next((cp for cp in candidates if cp.exists() and cp.is_file()), None)
+        if chosen is None:
+            raise HTTPException(status_code=400, detail="当前项目还没有可用的立绘或拆件图，请先上传图片")
+        raw_bytes = chosen.read_bytes()
+    else:
+        raise HTTPException(status_code=400, detail="请先上传角色立绘或拆件图")
+
+    try:
+        rig_data = await _slice_single_view_into_rig(
+            project_id,
+            proj,
+            raw_bytes,
+            mode=mode,
+            key_color=key_color,
+            min_area=min_area,
+            padding=padding,
+            denoise_specks=denoise_specks,
+            erode_px=erode_px,
+            split_strategy=split_strategy,
+            facing=facing,
+            neck_ratio=neck_ratio,
+            hip_ratio=hip_ratio,
+            mesh_density=mesh_density,
+            weight_falloff=weight_falloff,
+            view_key_override=view_key,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    save_project(proj)
+    return {"project": proj, "rig": rig_data}
+
+
+@app.post("/api/projects/{project_id}/rig/slice-turnaround")
+async def api_rig_slice_turnaround(
+    project_id: str,
+    image: UploadFile = File(...),
+    mode: str = Form("hybrid"),
+    key_color: str = Form("auto"),
+    min_area: int = Form(200),
+    padding: int = Form(4),
+    denoise_specks: bool = Form(True),
+    erode_px: int = Form(0),
+    split_strategy: str = Form("whole_body"),
+    neck_ratio: float = Form(0.40),
+    hip_ratio: float = Form(0.69),
+) -> dict[str, Any]:
+    """Split a 3-view horizontal turnaround (FRONT | SIDE | BACK) and slice all 3 facings into rig views."""
+    try:
+        proj = get_project(project_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    raw_bytes = await image.read()
+    turnaround_path = project_file_path(project_id, "rig/turnaround_sheet.png")
+    turnaround_path.parent.mkdir(parents=True, exist_ok=True)
+    turnaround_path.write_bytes(raw_bytes)
+
+    try:
+        view_slices = await asyncio.to_thread(split_turnaround_sheet, raw_bytes)
+        for vk, f_val in (("front", "front"), ("back", "back"), ("side", "side_right")):
+            await _slice_single_view_into_rig(
+                project_id,
+                proj,
+                view_slices[vk],
+                mode=mode,
+                key_color=key_color,
+                min_area=min_area,
+                padding=padding,
+                denoise_specks=denoise_specks,
+                erode_px=erode_px,
+                split_strategy=split_strategy,
+                facing=f_val,
+                neck_ratio=neck_ratio,
+                hip_ratio=hip_ratio,
+                mesh_density=18,
+                weight_falloff=2.8,
+                view_key_override=vk,
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    rig_data = _ensure_rig_views(proj["rig"])
+    rig_data["active_view"] = "side"
+    _mirror_active_view(rig_data)
     proj["rig"] = rig_data
     save_project(proj)
     return {"project": proj, "rig": rig_data}
+
+
+@app.post("/api/projects/{project_id}/rig/switch-view")
+def api_rig_switch_view(project_id: str, body: RigSwitchViewBody) -> dict[str, Any]:
+    """Switch active view between 'front', 'side', and 'back', saving current edits cleanly."""
+    try:
+        proj = get_project(project_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    target_view = (body.view or "").strip().lower()
+    if target_view not in ("front", "side", "back"):
+        raise HTTPException(status_code=400, detail=f"不支持的朝向视图: {body.view}")
+
+    rig = _ensure_rig_views(proj.get("rig") or {"sheet_size": [1024, 1024], "rig_mode": "parts", "facing": "side_right", "parts": [], "slots": []})
+    cur_view = rig.get("active_view") or _facing_to_view_key(rig.get("facing", "side_right"))
+    if body.parts is not None or body.slots is not None:
+        cur_entry = rig["views"].setdefault(cur_view, {
+            "facing": body.facing or rig.get("facing", "side_right"),
+            "sheet_size": copy.deepcopy(rig.get("sheet_size", [1024, 1024])),
+            "parts": [],
+            "slots": [],
+        })
+        if body.parts is not None:
+            cur_entry["parts"] = copy.deepcopy(body.parts)
+        if body.slots is not None:
+            cur_entry["slots"] = copy.deepcopy(body.slots)
+        if body.facing is not None:
+            cur_entry["facing"] = body.facing
+
+    rig["active_view"] = target_view
+    rig["rig_mode"] = "parts"
+    _mirror_active_view(rig)
+    proj["rig"] = rig
+    save_project(proj)
+    return {"project": proj, "rig": rig}
+
+
+@app.post("/api/projects/{project_id}/rig/builds")
+def api_rig_create_build(project_id: str, body: RigBuildCreateBody) -> dict[str, Any]:
+    """Create or rename an equipment/skin Build pack (Don't Starve OverrideSymbol style)."""
+    try:
+        proj = get_project(project_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    bname = body.name.strip()
+    if not bname:
+        raise HTTPException(status_code=400, detail="皮肤包名称不能为空")
+
+    rig = _ensure_rig_views(proj.get("rig") or {"sheet_size": [1024, 1024], "parts": [], "slots": []})
+    builds = rig.setdefault("builds", [])
+    existing = next((b for b in builds if body.build_id and b.get("id") == body.build_id), None)
+    if existing is not None:
+        existing["name"] = bname
+        entry = existing
+    else:
+        entry = {
+            "id": f"build_{uuid.uuid4().hex[:8]}",
+            "name": bname,
+            "overrides": {},
+        }
+        builds.append(entry)
+        rig["active_build_id"] = entry["id"]
+
+    proj["rig"] = rig
+    save_project(proj)
+    return {"build": entry, "builds": builds, "rig": rig, "project": proj}
+
+
+@app.delete("/api/projects/{project_id}/rig/builds/{build_id}")
+def api_rig_delete_build(project_id: str, build_id: str) -> dict[str, Any]:
+    try:
+        proj = get_project(project_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    rig = _ensure_rig_views(proj.get("rig") or {})
+    builds = rig.get("builds") or []
+    idx = next((i for i, b in enumerate(builds) if b.get("id") == build_id), -1)
+    if idx < 0:
+        raise HTTPException(status_code=404, detail=f"找不到皮肤包: {build_id}")
+
+    builds.pop(idx)
+    if rig.get("active_build_id") == build_id:
+        rig["active_build_id"] = builds[0]["id"] if builds else ""
+    builds_dir = project_file_path(project_id, "rig/builds")
+    if builds_dir.exists():
+        for fp in builds_dir.glob(f"{build_id}_*.png"):
+            fp.unlink()
+    proj["rig"] = rig
+    save_project(proj)
+    return {"builds": builds, "rig": rig, "project": proj}
+
+
+@app.post("/api/projects/{project_id}/rig/builds/{build_id}/override")
+async def api_rig_upload_build_override(
+    project_id: str,
+    build_id: str,
+    image: UploadFile = File(...),
+    view: str = Form("side"),
+    symbol: str = Form("swap_body"),
+    mode: str = Form("hybrid"),
+    key_color: str = Form("auto"),
+) -> dict[str, Any]:
+    """Upload and auto-matte an override sprite for a (view, symbol) slot in a Build pack."""
+    try:
+        proj = get_project(project_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    rig = _ensure_rig_views(proj.get("rig") or {})
+    build = next((b for b in (rig.get("builds") or []) if b.get("id") == build_id), None)
+    if build is None:
+        raise HTTPException(status_code=404, detail=f"找不到皮肤包: {build_id}")
+
+    vk = view.strip().lower()
+    if vk not in ("front", "side", "back"):
+        vk = "side"
+    sym = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in symbol.strip()) or "swap_body"
+    raw_bytes = await image.read()
+    png_bytes, pw, ph = await asyncio.to_thread(extract_build_override_sprite, raw_bytes, mode=mode, key_color=key_color)
+
+    builds_dir = project_file_path(project_id, "rig/builds")
+    builds_dir.mkdir(parents=True, exist_ok=True)
+    fname = f"{build_id}_{vk}_{sym}.png"
+    (builds_dir / fname).write_bytes(png_bytes)
+
+    key = f"{vk}:{sym}"
+    prev_ov = (build.get("overrides") or {}).get(key, {})
+    ov_entry = {
+        "view": vk,
+        "symbol": sym,
+        "file": fname,
+        "rel_path": f"rig/builds/{fname}",
+        "width": pw,
+        "height": ph,
+        "offset_x": float(prev_ov.get("offset_x", 0.0)),
+        "offset_y": float(prev_ov.get("offset_y", 0.0)),
+        "scale": float(prev_ov.get("scale", 1.0)),
+        "rot_deg": float(prev_ov.get("rot_deg", 0.0)),
+    }
+    build.setdefault("overrides", {})[key] = ov_entry
+    rig["active_build_id"] = build_id
+    proj["rig"] = rig
+    save_project(proj)
+    return {"override": ov_entry, "build": build, "rig": rig, "project": proj}
+
+
+@app.post("/api/projects/{project_id}/rig/builds/{build_id}/transform")
+def api_rig_transform_build_override(project_id: str, build_id: str, body: RigBuildTransformBody) -> dict[str, Any]:
+    try:
+        proj = get_project(project_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    rig = _ensure_rig_views(proj.get("rig") or {})
+    build = next((b for b in (rig.get("builds") or []) if b.get("id") == build_id), None)
+    if build is None:
+        raise HTTPException(status_code=404, detail=f"找不到皮肤包: {build_id}")
+
+    key = f"{body.view.strip().lower()}:{body.symbol.strip()}"
+    overrides = build.setdefault("overrides", {})
+    if body.remove:
+        ov = overrides.pop(key, None)
+        if ov and ov.get("file"):
+            fp = project_file_path(project_id, f"rig/builds/{ov['file']}")
+            if fp.exists():
+                fp.unlink()
+    else:
+        ov = overrides.get(key)
+        if ov is None:
+            raise HTTPException(status_code=404, detail=f"该皮肤包尚未上传 {key} 覆盖贴图")
+        ov["offset_x"] = round(float(body.offset_x), 1)
+        ov["offset_y"] = round(float(body.offset_y), 1)
+        ov["scale"] = round(max(0.1, float(body.scale)), 3)
+        ov["rot_deg"] = round(float(body.rot_deg), 1)
+
+    proj["rig"] = rig
+    save_project(proj)
+    return {"build": build, "rig": rig, "project": proj}
+
+
+@app.post("/api/projects/{project_id}/rig/active-build")
+def api_rig_set_active_build(project_id: str, body: RigActiveBuildBody) -> dict[str, Any]:
+    try:
+        proj = get_project(project_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    rig = _ensure_rig_views(proj.get("rig") or {})
+    bid = (body.build_id or "").strip()
+    if bid and not any(b.get("id") == bid for b in (rig.get("builds") or [])):
+        raise HTTPException(status_code=404, detail=f"找不到皮肤包: {bid}")
+    rig["active_build_id"] = bid
+    proj["rig"] = rig
+    save_project(proj)
+    return {"rig": rig, "project": proj}
 
 
 @app.post("/api/projects/{project_id}/rig/update")
@@ -1053,7 +1450,7 @@ def api_rig_update(project_id: str, body: RigUpdateBody) -> dict[str, Any]:
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    rig = proj.get("rig") or {"sheet_size": [1024, 1024], "parts": [], "slots": []}
+    rig = _ensure_rig_views(proj.get("rig") or {"sheet_size": [1024, 1024], "parts": [], "slots": []})
     rig["parts"] = body.parts
     rig["slots"] = body.slots
     if body.rig_mode is not None:
@@ -1062,6 +1459,14 @@ def api_rig_update(project_id: str, body: RigUpdateBody) -> dict[str, Any]:
         rig["facing"] = body.facing
     if body.skinned_mesh is not None:
         rig["skinned_mesh"] = body.skinned_mesh
+    av = rig.get("active_view") or _facing_to_view_key(rig.get("facing", "side_right"))
+    rig["active_view"] = av
+    rig["views"][av] = {
+        "facing": rig.get("facing", "side_right"),
+        "sheet_size": copy.deepcopy(rig.get("sheet_size", [1024, 1024])),
+        "parts": copy.deepcopy(body.parts),
+        "slots": copy.deepcopy(body.slots),
+    }
     proj["rig"] = rig
     save_project(proj)
     return {"project": proj, "rig": rig}
@@ -1143,7 +1548,7 @@ def api_rig_load_preset(project_id: str, preset_id: str) -> dict[str, Any]:
     saved_parts = entry.get("parts") or []
     if saved_parts:
         live_by_id = {p.get("id"): p for p in (rig.get("parts") or [])}
-        overlay_keys = ("name", "parent_id", "z_index", "pivot_x", "pivot_y", "pos_x", "pos_y", "rest_rot_deg")
+        overlay_keys = ("name", "symbol", "parent_id", "z_index", "pivot_x", "pivot_y", "pos_x", "pos_y", "rest_rot_deg")
         restored_parts: list[dict[str, Any]] = []
         for sp in saved_parts:
             sid = sp.get("id")
@@ -1169,9 +1574,16 @@ def api_rig_load_preset(project_id: str, preset_id: str) -> dict[str, Any]:
             max_influences=3,
         )
 
-    proj["rig"] = rig
+    proj["rig"] = _ensure_rig_views(rig)
+    av = proj["rig"].get("active_view") or _facing_to_view_key(proj["rig"].get("facing", "side_right"))
+    proj["rig"]["views"][av] = {
+        "facing": proj["rig"].get("facing", "side_right"),
+        "sheet_size": copy.deepcopy(proj["rig"].get("sheet_size", [1024, 1024])),
+        "parts": copy.deepcopy(proj["rig"].get("parts", [])),
+        "slots": copy.deepcopy(proj["rig"].get("slots", [])),
+    }
     save_project(proj)
-    return {"project": proj, "rig": rig, "preset": entry}
+    return {"project": proj, "rig": proj["rig"], "preset": entry}
 
 
 @app.delete("/api/projects/{project_id}/rig/presets/{preset_id}")
@@ -1206,14 +1618,17 @@ async def api_update_rig_part_mask(
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    rig = proj.get("rig") or {}
+    rig = _ensure_rig_views(proj.get("rig") or {})
     parts = rig.get("parts") or []
     target = next((p for p in parts if p.get("id") == part_id), None)
     if target is None:
         raise HTTPException(status_code=404, detail=f"找不到部件: {part_id}")
 
     parts_dir = project_file_path(project_id, "rig/parts")
-    sheet_path = project_file_path(project_id, "rig/parts_sheet.png")
+    av = rig.get("active_view") or _facing_to_view_key(rig.get("facing", "side_right"))
+    sheet_path = project_file_path(project_id, f"rig/parts_sheet_{av}.png")
+    if not sheet_path.exists():
+        sheet_path = project_file_path(project_id, "rig/parts_sheet.png")
     try:
         res = reapply_rig_part_mask(
             parts_dir=parts_dir,
@@ -1225,6 +1640,11 @@ async def api_update_rig_part_mask(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     target.update(res)
+    if av in (rig.get("views") or {}):
+        for vp in rig["views"][av].get("parts", []):
+            if vp.get("id") == part_id:
+                vp.update(res)
+    proj["rig"] = rig
     save_project(proj)
     return {"part": target, "project": proj}
 
@@ -1260,7 +1680,7 @@ def api_rig_export(project_id: str, body: RigExportBody) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     rig = proj.get("rig")
-    if not rig or (not rig.get("parts") and not rig.get("skinned_mesh")):
+    if not rig or (not rig.get("parts") and not rig.get("skinned_mesh") and not rig.get("views")):
         raise HTTPException(status_code=400, detail="请先上传并生成 2D 骨骼拆件或软蒙皮网格")
 
     godot_proj = ""
@@ -1274,6 +1694,7 @@ def api_rig_export(project_id: str, body: RigExportBody) -> dict[str, Any]:
     zip_name = f"{project_id}_{safe_char}_rig.zip"
     zip_path = EXPORTS_DIR / zip_name
     parts_dir = project_file_path(project_id, "rig/parts")
+    builds_dir = project_file_path(project_id, "rig/builds")
     try:
         meta = export_rig_bundle(
             parts_dir=parts_dir,
@@ -1284,6 +1705,7 @@ def api_rig_export(project_id: str, body: RigExportBody) -> dict[str, Any]:
             godot_project_dir=godot_proj,
             export_mode=body.export_mode,
             include_animations=body.include_animations,
+            builds_dir=builds_dir,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

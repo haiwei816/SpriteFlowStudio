@@ -1182,6 +1182,128 @@ class SpriteFlowPipelineTests(unittest.TestCase):
             lead_vals = [float(x.strip()) for x in m_lead.group(1).split(",")]
             self.assertAlmostEqual(lead_vals[4], -0.56 * dir_s, places=3)
 
+    def test_rig_multiview_turnaround_builds_and_ranged_attack(self) -> None:
+        import re
+
+        # 1. Build a synthetic 3-view horizontal turnaround (FRONT | SIDE | BACK) on green backdrop
+        sheet = Image.new("RGBA", (900, 420), (0, 255, 0, 255))
+        arr = np.array(sheet)
+        for panel_idx, x_off in enumerate((0, 300, 600)):
+            arr[40:140, x_off + 100 : x_off + 200] = [210 - panel_idx * 10, 175, 145, 255]  # head
+            arr[140:280, x_off + 70 : x_off + 230] = [90, 60 + panel_idx * 15, 50, 255]    # torso + arms
+            arr[280:390, x_off + 95 : x_off + 140] = [60, 45, 40, 255]                      # leg L
+            arr[280:390, x_off + 160 : x_off + 205] = [60, 45, 40, 255]                     # leg R
+        tbuf = io.BytesIO()
+        Image.fromarray(arr, mode="RGBA").save(tbuf, format="PNG")
+
+        proj = self.client.post("/api/projects", json={"name": "RaccoonPaperDoll"}).json()["project"]
+        pid = proj["id"]
+
+        # 2. One-click split turnaround into front, side, back views
+        resp_turn = self.client.post(
+            f"/api/projects/{pid}/rig/slice-turnaround",
+            files={"image": ("turnaround.png", tbuf.getvalue(), "image/png")},
+            data={"mode": "chroma", "split_strategy": "whole_body", "neck_ratio": "0.30", "hip_ratio": "0.66"},
+        )
+        self.assertEqual(resp_turn.status_code, 200, resp_turn.text)
+        rig = resp_turn.json()["rig"]
+        self.assertEqual(rig["active_view"], "side")
+        for vk in ("front", "side", "back"):
+            self.assertIn(vk, rig["views"])
+            self.assertGreaterEqual(len(rig["views"][vk]["parts"]), 5)
+
+        # 3. Switch to 'front' view and tag torso with swap_body symbol
+        front_parts = rig["views"]["front"]["parts"]
+        for pt in front_parts:
+            if pt["name"] == "torso":
+                pt["symbol"] = "swap_body"
+        sw_resp = self.client.post(
+            f"/api/projects/{pid}/rig/switch-view",
+            json={"view": "front", "parts": rig["parts"], "slots": rig["slots"], "facing": rig["facing"]},
+        )
+        self.assertEqual(sw_resp.status_code, 200, sw_resp.text)
+        self.assertEqual(sw_resp.json()["rig"]["active_view"], "front")
+
+        # Update side view torso symbol as well
+        for pt in rig["views"]["side"]["parts"]:
+            if pt["name"] == "torso":
+                pt["symbol"] = "swap_body"
+        self.client.post(
+            f"/api/projects/{pid}/rig/switch-view",
+            json={"view": "side", "parts": front_parts, "slots": sw_resp.json()["rig"]["slots"], "facing": "front"},
+        )
+
+        # 4. Create Build pack, upload swap_body override & adjust transform
+        b_resp = self.client.post(f"/api/projects/{pid}/rig/builds", json={"name": "beer_armor"})
+        self.assertEqual(b_resp.status_code, 200, b_resp.text)
+        bid = b_resp.json()["build"]["id"]
+
+        ov_img = Image.new("RGBA", (120, 140), (0, 255, 0, 255))
+        ov_arr = np.array(ov_img)
+        ov_arr[15:125, 20:100] = [180, 90, 40, 255]
+        obuf = io.BytesIO()
+        Image.fromarray(ov_arr, mode="RGBA").save(obuf, format="PNG")
+
+        up_resp = self.client.post(
+            f"/api/projects/{pid}/rig/builds/{bid}/override",
+            files={"image": ("armor.png", obuf.getvalue(), "image/png")},
+            data={"view": "side", "symbol": "swap_body", "mode": "chroma"},
+        )
+        self.assertEqual(up_resp.status_code, 200, up_resp.text)
+        self.assertEqual(up_resp.json()["override"]["symbol"], "swap_body")
+
+        tf_resp = self.client.post(
+            f"/api/projects/{pid}/rig/builds/{bid}/transform",
+            json={"view": "side", "symbol": "swap_body", "offset_x": 4.0, "offset_y": -6.0, "scale": 1.15, "rot_deg": 5.0},
+        )
+        self.assertEqual(tf_resp.status_code, 200, tf_resp.text)
+        ov_saved = tf_resp.json()["build"]["overrides"]["side:swap_body"]
+        self.assertAlmostEqual(float(ov_saved["offset_x"]), 4.0)
+        self.assertAlmostEqual(float(ov_saved["scale"]), 1.15)
+
+        # 5. Export multiview PaperDoll + Builds + PaperDoll controller script
+        godot_dir = TEST_DATA_DIR / "MockGodotPaperDoll"
+        godot_dir.mkdir(parents=True, exist_ok=True)
+        exp_resp = self.client.post(
+            f"/api/projects/{pid}/rig/export",
+            json={
+                "godot_res_dir": "res://assets/rigs",
+                "direct_write_godot": True,
+                "godot_project_dir": str(godot_dir),
+                "export_mode": "multiview",
+                "include_animations": True,
+            },
+        )
+        self.assertEqual(exp_resp.status_code, 200, exp_resp.text)
+        meta = exp_resp.json()["metadata"]
+        self.assertEqual(meta["export_mode"], "multiview")
+        self.assertEqual(set(meta["views"]), {"front", "side", "back"})
+        self.assertIn("attack", meta["animations"])
+        self.assertIn("attack_ranged", meta["animations"])
+
+        tscn_path = godot_dir / "assets" / "rigs" / "RaccoonPaperDoll_rig.tscn"
+        gd_path = godot_dir / "assets" / "rigs" / "RaccoonPaperDoll_paperdoll.gd"
+        build_json = godot_dir / "assets" / "rigs" / "builds" / f"{bid}.json"
+        self.assertTrue(tscn_path.exists())
+        self.assertTrue(gd_path.exists())
+        self.assertTrue(build_json.exists())
+
+        tscn = tscn_path.read_text(encoding="utf-8")
+        m_steps = re.search(r"load_steps=(\d+)", tscn)
+        self.assertIsNotNone(m_steps)
+        expected_steps = tscn.count("[ext_resource ") + tscn.count("[sub_resource ") + 1
+        self.assertEqual(int(m_steps.group(1)), expected_steps)
+        self.assertIn('[node name="Facing_front" type="Node2D" parent="."]', tscn)
+        self.assertIn('[node name="Facing_side" type="Node2D" parent="."]', tscn)
+        self.assertIn('[node name="Facing_back" type="Node2D" parent="."]', tscn)
+        self.assertIn('resource_name = "attack_ranged"', tscn)
+        self.assertIn('metadata/symbol = "swap_body"', tscn)
+
+        gd = gd_path.read_text(encoding="utf-8")
+        self.assertIn("func set_facing_vector(", gd)
+        self.assertIn("func override_symbol(", gd)
+        self.assertIn("func apply_build(", gd)
+
 
 if __name__ == "__main__":
     unittest.main()

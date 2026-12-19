@@ -381,7 +381,13 @@ def _classify_bone_role(name: str, is_root: bool, facing: str = "side_right") ->
         return "chest"
     if "head" in n:
         return "head"
-    if "cape" in n or "cloak" in n:
+    if "tail" in n:
+        return "tail"
+    if "hat" in n or "helmet" in n:
+        return "hat"
+    if "weapon" in n or "sword" in n or "gun" in n:
+        return "weapon"
+    if "cape" in n or "cloak" in n or "scabbard" in n:
         return "cape"
     if "leg_l" in n or "thigh_l" in n:
         return "leg_l_lower" if ("lower" in n or "calf" in n or "shin" in n) else "leg_l_upper"
@@ -489,15 +495,19 @@ def _generate_rig_animation_subresources(
     facing: str = "side_right",
     char_height: float = 400.0,
     is_skinned_mesh: bool = False,
+    id_suffix: str = "",
 ) -> tuple[list[str], int]:
-    """Generate Godot 4 Animation sub-resources (RESET, idle, walk, attack) and AnimationLibrary."""
+    """Generate Godot 4 Animation sub-resources (RESET, idle, walk, attack, attack_ranged) and AnimationLibrary."""
     dir_sign = -1.0 if facing == "side_left" else 1.0
+    is_cardinal_fb = facing in ("front", "back")
     h_ref = max(60.0, float(char_height or 400.0))
+    sfx = f"_{id_suffix}" if id_suffix else ""
+    lib_id = f"AnimationLibrary_{id_suffix}" if id_suffix else "AnimationLibrary_main"
     lines: list[str] = []
 
     # 1. RESET
     lines.extend([
-        '[sub_resource type="Animation" id="Animation_RESET"]',
+        f'[sub_resource type="Animation" id="Animation_RESET{sfx}"]',
         'length = 0.001',
     ])
     t_idx = 0
@@ -512,7 +522,7 @@ def _generate_rig_animation_subresources(
 
     # 2. idle (1.2s loop)
     lines.extend([
-        '[sub_resource type="Animation" id="Animation_idle"]',
+        f'[sub_resource type="Animation" id="Animation_idle{sfx}"]',
         'resource_name = "idle"',
         'length = 1.2',
         'loop_mode = 1',
@@ -553,21 +563,22 @@ def _generate_rig_animation_subresources(
             )
             lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', idle_t, vals))
             t_idx += 1
-        elif role == "cape":
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', idle_t, [0.0, 0.06 * dir_sign, 0.11 * dir_sign, 0.06 * dir_sign, 0.0]))
+        elif role in ("cape", "tail"):
+            amp = 0.14 if role == "tail" else 0.11
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', idle_t, [0.0, amp * 0.55 * dir_sign, amp * dir_sign, -amp * 0.45 * dir_sign, 0.0]))
             t_idx += 1
     lines.append("")
 
-    # 3. walk (0.8s loop)
+    # 3. walk (0.8s loop — Don't Starve paper waddle for front/back, stride for side)
     lines.extend([
-        '[sub_resource type="Animation" id="Animation_walk"]',
+        f'[sub_resource type="Animation" id="Animation_walk{sfx}"]',
         'resource_name = "walk"',
         'length = 0.8',
         'loop_mode = 1',
     ])
     t_idx = 0
     walk_t = [0.0, 0.2, 0.4, 0.6, 0.8]
-    bounce = -0.020 * h_ref
+    bounce = (-0.028 if is_cardinal_fb else -0.020) * h_ref
     for br in bone_records:
         role = br["role"]
         if br["is_root"]:
@@ -581,19 +592,27 @@ def _generate_rig_animation_subresources(
                 )
             )
             t_idx += 1
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, [0.04 * dir_sign, 0.07 * dir_sign, 0.04 * dir_sign, 0.07 * dir_sign, 0.04 * dir_sign]))
+            r_vals = (
+                [-0.075, 0.0, 0.075, 0.0, -0.075]
+                if is_cardinal_fb
+                else [0.04 * dir_sign, 0.07 * dir_sign, 0.04 * dir_sign, 0.07 * dir_sign, 0.04 * dir_sign]
+            )
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, r_vals))
             t_idx += 1
         elif role == "chest":
             lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, [0.03 * dir_sign, -0.02 * dir_sign, 0.03 * dir_sign, -0.02 * dir_sign, 0.03 * dir_sign]))
             t_idx += 1
         elif role == "head":
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, [-0.03 * dir_sign, 0.03 * dir_sign, -0.03 * dir_sign, 0.03 * dir_sign, -0.03 * dir_sign]))
+            h_vals = [0.05, 0.0, -0.05, 0.0, 0.05] if is_cardinal_fb else [-0.03 * dir_sign, 0.03 * dir_sign, -0.03 * dir_sign, 0.03 * dir_sign, -0.03 * dir_sign]
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, h_vals))
             t_idx += 1
         elif role == "leg_l_upper":
             vals = (
-                [0.0, 0.20 * dir_sign, -0.04 * dir_sign, -0.22 * dir_sign, 0.0]
-                if is_skinned_mesh
-                else [0.0, 0.28 * dir_sign, -0.06 * dir_sign, -0.30 * dir_sign, 0.0]
+                [-0.14, 0.0, 0.16, 0.0, -0.14] if is_cardinal_fb else (
+                    [0.0, 0.20 * dir_sign, -0.04 * dir_sign, -0.22 * dir_sign, 0.0]
+                    if is_skinned_mesh
+                    else [0.0, 0.28 * dir_sign, -0.06 * dir_sign, -0.30 * dir_sign, 0.0]
+                )
             )
             lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals))
             t_idx += 1
@@ -607,9 +626,11 @@ def _generate_rig_animation_subresources(
             t_idx += 1
         elif role == "leg_r_upper":
             vals = (
-                [-0.04 * dir_sign, -0.22 * dir_sign, 0.0, 0.20 * dir_sign, -0.04 * dir_sign]
-                if is_skinned_mesh
-                else [-0.06 * dir_sign, -0.30 * dir_sign, 0.0, 0.28 * dir_sign, -0.06 * dir_sign]
+                [0.16, 0.0, -0.14, 0.0, 0.16] if is_cardinal_fb else (
+                    [-0.04 * dir_sign, -0.22 * dir_sign, 0.0, 0.20 * dir_sign, -0.04 * dir_sign]
+                    if is_skinned_mesh
+                    else [-0.06 * dir_sign, -0.30 * dir_sign, 0.0, 0.28 * dir_sign, -0.06 * dir_sign]
+                )
             )
             lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals))
             t_idx += 1
@@ -622,7 +643,7 @@ def _generate_rig_animation_subresources(
             lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals))
             t_idx += 1
         elif role == "arm_front_upper":
-            vals = [0.0, -0.20 * dir_sign, 0.0, 0.18 * dir_sign, 0.0] if is_skinned_mesh else [0.0, -0.32 * dir_sign, 0.0, 0.30 * dir_sign, 0.0]
+            vals = [0.16, 0.0, -0.16, 0.0, 0.16] if is_cardinal_fb else ([0.0, -0.20 * dir_sign, 0.0, 0.18 * dir_sign, 0.0] if is_skinned_mesh else [0.0, -0.32 * dir_sign, 0.0, 0.30 * dir_sign, 0.0])
             lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals))
             t_idx += 1
         elif role == "arm_front_lower":
@@ -634,7 +655,7 @@ def _generate_rig_animation_subresources(
             lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals))
             t_idx += 1
         elif role == "arm_back_upper":
-            vals = [0.0, 0.18 * dir_sign, 0.0, -0.20 * dir_sign, 0.0] if is_skinned_mesh else [0.0, 0.30 * dir_sign, 0.0, -0.32 * dir_sign, 0.0]
+            vals = [-0.16, 0.0, 0.16, 0.0, -0.16] if is_cardinal_fb else ([0.0, 0.18 * dir_sign, 0.0, -0.20 * dir_sign, 0.0] if is_skinned_mesh else [0.0, 0.30 * dir_sign, 0.0, -0.32 * dir_sign, 0.0])
             lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals))
             t_idx += 1
         elif role == "arm_back_lower":
@@ -645,19 +666,19 @@ def _generate_rig_animation_subresources(
             )
             lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals))
             t_idx += 1
-        elif role == "cape":
+        elif role in ("cape", "tail"):
             vals = (
-                [0.08 * dir_sign, 0.20 * dir_sign, 0.10 * dir_sign, 0.20 * dir_sign, 0.08 * dir_sign]
+                [0.08 * dir_sign, 0.20 * dir_sign, -0.10 * dir_sign, 0.20 * dir_sign, 0.08 * dir_sign]
                 if is_skinned_mesh
-                else [0.14 * dir_sign, 0.26 * dir_sign, 0.16 * dir_sign, 0.26 * dir_sign, 0.14 * dir_sign]
+                else [0.14 * dir_sign, 0.26 * dir_sign, -0.16 * dir_sign, 0.26 * dir_sign, 0.14 * dir_sign]
             )
             lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals))
             t_idx += 1
     lines.append("")
 
-    # 4. attack (0.64s one-shot: elbow whip overhead cleave + grounded combat lunge)
+    # 4. attack (0.64s one-shot melee: elbow whip overhead cleave + grounded combat lunge)
     lines.extend([
-        '[sub_resource type="Animation" id="Animation_attack"]',
+        f'[sub_resource type="Animation" id="Animation_attack{sfx}"]',
         'resource_name = "attack"',
         'length = 0.64',
         'loop_mode = 0',
@@ -778,7 +799,7 @@ def _generate_rig_animation_subresources(
             )
             lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals))
             t_idx += 1
-        elif role == "cape":
+        elif role in ("cape", "tail"):
             vals = (
                 [0.0, -0.05 * dir_sign, -0.10 * dir_sign, 0.18 * dir_sign, 0.34 * dir_sign, 0.28 * dir_sign, 0.0]
                 if is_skinned_mesh
@@ -788,33 +809,87 @@ def _generate_rig_animation_subresources(
             t_idx += 1
     lines.append("")
 
-    # 5. AnimationLibrary
+    # 5. attack_ranged (0.42s one-shot ranged recoil: raise weapon -> fire kickback -> recover)
     lines.extend([
-        '[sub_resource type="AnimationLibrary" id="AnimationLibrary_main"]',
+        f'[sub_resource type="Animation" id="Animation_attack_ranged{sfx}"]',
+        'resource_name = "attack_ranged"',
+        'length = 0.42',
+        'loop_mode = 0',
+    ])
+    t_idx = 0
+    rng_t = [0.0, 0.07, 0.13, 0.22, 0.42]
+    for br in bone_records:
+        role = br["role"]
+        if br["is_root"]:
+            rx, ry = br["rel_pos"]
+            pos_vals = (
+                [(rx, ry), (rx + 0.006 * h_ref * dir_sign, ry + 0.006 * h_ref), (rx - 0.022 * h_ref * dir_sign, ry + 0.012 * h_ref), (rx - 0.012 * h_ref * dir_sign, ry + 0.008 * h_ref), (rx, ry)]
+                if is_cardinal_fb else
+                [(rx, ry), (rx + 0.010 * h_ref * dir_sign, ry + 0.008 * h_ref), (rx - 0.036 * h_ref * dir_sign, ry + 0.016 * h_ref), (rx - 0.020 * h_ref * dir_sign, ry + 0.010 * h_ref), (rx, ry)]
+            )
+            rot_vals = [0.0, 0.03 * dir_sign, -0.10 * dir_sign, -0.05 * dir_sign, 0.0]
+            lines.extend(_format_vec2_anim_track(t_idx, f'{br["scene_path"]}:position', rng_t, pos_vals))
+            t_idx += 1
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, rot_vals))
+            t_idx += 1
+        elif role == "chest":
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, 0.04 * dir_sign, -0.11 * dir_sign, -0.06 * dir_sign, 0.0]))
+            t_idx += 1
+        elif role == "head":
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, -0.03 * dir_sign, 0.08 * dir_sign, 0.04 * dir_sign, 0.0]))
+            t_idx += 1
+        elif role == "arm_front_upper":
+            aim_a = -0.65 if is_cardinal_fb else -1.22
+            kick_a = -0.95 if is_cardinal_fb else -1.56
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, aim_a * dir_sign, kick_a * dir_sign, (aim_a - 0.12) * dir_sign, 0.0]))
+            t_idx += 1
+        elif role == "arm_front_lower":
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, -0.18 * dir_sign, -0.45 * dir_sign, -0.22 * dir_sign, 0.0]))
+            t_idx += 1
+        elif role == "arm_back_upper":
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, -0.55 * dir_sign, -0.78 * dir_sign, -0.48 * dir_sign, 0.0]))
+            t_idx += 1
+        elif role == "arm_back_lower":
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, -0.42 * dir_sign, -0.60 * dir_sign, -0.35 * dir_sign, 0.0]))
+            t_idx += 1
+        elif role == front_leg_up:
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, -0.08 * dir_sign, -0.16 * dir_sign, -0.10 * dir_sign, 0.0]))
+            t_idx += 1
+        elif role == back_leg_up:
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, 0.10 * dir_sign, 0.22 * dir_sign, 0.14 * dir_sign, 0.0]))
+            t_idx += 1
+        elif role in ("cape", "tail"):
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, 0.06 * dir_sign, -0.28 * dir_sign, -0.14 * dir_sign, 0.0]))
+            t_idx += 1
+    lines.append("")
+
+    # 6. AnimationLibrary
+    lines.extend([
+        f'[sub_resource type="AnimationLibrary" id="{lib_id}"]',
         '_data = {',
-        '&"RESET": SubResource("Animation_RESET"),',
-        '&"attack": SubResource("Animation_attack"),',
-        '&"idle": SubResource("Animation_idle"),',
-        '&"walk": SubResource("Animation_walk")',
+        f'&"RESET": SubResource("Animation_RESET{sfx}"),',
+        f'&"attack": SubResource("Animation_attack{sfx}"),',
+        f'&"attack_ranged": SubResource("Animation_attack_ranged{sfx}"),',
+        f'&"idle": SubResource("Animation_idle{sfx}"),',
+        f'&"walk": SubResource("Animation_walk{sfx}")',
         '}',
         "",
     ])
-    return lines, 5
+    return lines, 6
 
 
-def generate_godot_skeleton2d_tscn(
-    character_name: str,
+def _build_skeleton_view_block(
+    parent_node: str,
+    skel_parent_rel: str,
     parts_meta: list[dict[str, Any]],
     slots_meta: list[dict[str, Any]],
-    godot_res_dir: str = "res://assets/rigs",
+    part_ext_id: dict[str, str],
+    *,
     facing: str = "side_right",
     include_animations: bool = True,
-) -> str:
-    """Generate a valid Godot 4 Skeleton2D + Bone2D + Sprite2D + Marker2D + AnimationPlayer .tscn file."""
-    safe_char = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in character_name.strip()) or "Character"
-    res_dir = godot_res_dir.rstrip("/")
-
-    # Compute foot-bottom center origin from the union bounding box of all parts
+    id_suffix: str = "",
+) -> tuple[list[str], list[str], int]:
+    """Build Skeleton2D + Bone2D + Sprite2D + Marker2D + AnimationPlayer node/subresource lines for one view."""
     if parts_meta:
         lefts = [float(p.get("pos_x", 0.0)) - float(p.get("pivot_x", float(p["width"]) / 2.0)) for p in parts_meta]
         tops = [float(p.get("pos_y", 0.0)) - float(p.get("pivot_y", float(p["height"]) / 2.0)) for p in parts_meta]
@@ -827,13 +902,6 @@ def generate_godot_skeleton2d_tscn(
         origin_x, origin_y = 0.0, 0.0
         char_height = 400.0
 
-    ext_lines: list[str] = []
-    part_ext_id: dict[str, str] = {}
-    for idx, part in enumerate(parts_meta, start=1):
-        ext_id = f"{idx}_{part['id']}"
-        part_ext_id[part["id"]] = ext_id
-        ext_lines.append(f'[ext_resource type="Texture2D" path="{res_dir}/parts/{part["file"]}" id="{ext_id}"]')
-
     by_id = {p["id"]: p for p in parts_meta}
     children_map: dict[str, list[dict[str, Any]]] = {}
     roots: list[dict[str, Any]] = []
@@ -844,17 +912,17 @@ def generate_godot_skeleton2d_tscn(
         else:
             roots.append(p)
 
+    skel_name = "Skeleton2D"
+    skel_node_path = f"{skel_parent_rel}/{skel_name}" if skel_parent_rel != "." else skel_name
     node_lines: list[str] = [
-        f'[node name="{safe_char}Rig" type="Node2D"]',
-        "",
-        '[node name="Skeleton2D" type="Skeleton2D" parent="."]',
+        f'[node name="{skel_name}" type="Skeleton2D" parent="{parent_node}"]',
         "",
     ]
 
     bone_records: list[dict[str, Any]] = []
     visited: set[str] = set()
 
-    def _emit_bone(part: dict[str, Any], parent_node_path: str, parent_world: tuple[float, float], is_root_node: bool) -> None:
+    def _emit_bone(part: dict[str, Any], parent_node_path: str, anim_parent_path: str, parent_world: tuple[float, float], is_root_node: bool) -> None:
         pid = part["id"]
         if pid in visited:
             return
@@ -874,6 +942,7 @@ def generate_godot_skeleton2d_tscn(
         off_y = ph / 2.0 - piv_y
         z_idx = int(part.get("z_index", 0))
         rest_rad = math.radians(float(part.get("rest_rot_deg", 0.0) or 0.0))
+        sym = str(part.get("symbol") or "").strip()
 
         children = [ch for ch in children_map.get(pid, []) if ch["id"] not in visited]
         child_worlds = [(float(ch.get("pos_x", 0.0)) - origin_x, float(ch.get("pos_y", 0.0)) - origin_y) for ch in children]
@@ -886,9 +955,10 @@ def generate_godot_skeleton2d_tscn(
         )
 
         cur_bone_path = f"{parent_node_path}/{bone_name}"
+        cur_anim_path = f"{anim_parent_path}/{bone_name}"
         bone_records.append(
             {
-                "scene_path": cur_bone_path,
+                "scene_path": cur_anim_path,
                 "name": part["name"],
                 "role": role,
                 "is_root": is_root_node,
@@ -906,9 +976,11 @@ def generate_godot_skeleton2d_tscn(
                 f'z_index = {z_idx}',
                 f'texture = ExtResource("{part_ext_id[pid]}")',
                 f'offset = Vector2({off_x:.1f}, {off_y:.1f})',
-                "",
             ]
         )
+        if sym:
+            sprite_lines.append(f'metadata/symbol = "{sym}"')
+        sprite_lines.append("")
 
         node_lines.extend(
             [
@@ -937,15 +1009,14 @@ def generate_godot_skeleton2d_tscn(
                 )
 
         for ch in children:
-            _emit_bone(ch, cur_bone_path, (wx, wy), False)
+            _emit_bone(ch, cur_bone_path, cur_anim_path, (wx, wy), False)
 
     for r in roots:
-        _emit_bone(r, "Skeleton2D", (0.0, 0.0), True)
+        _emit_bone(r, skel_node_path, "Skeleton2D", (0.0, 0.0), True)
 
-    # Guard against parent_id cycles by emitting any remaining unvisited parts as root bones
     for p in parts_meta:
         if p["id"] not in visited:
-            _emit_bone(p, "Skeleton2D", (0.0, 0.0), True)
+            _emit_bone(p, skel_node_path, "Skeleton2D", (0.0, 0.0), True)
 
     for sl in slots_meta:
         if not sl.get("parent_id") or sl.get("parent_id") not in by_id:
@@ -954,7 +1025,7 @@ def generate_godot_skeleton2d_tscn(
             sy = float(sl.get("pos_y", 0.0)) - origin_y
             node_lines.extend(
                 [
-                    f'[node name="{slot_name}" type="Marker2D" parent="Skeleton2D"]',
+                    f'[node name="{slot_name}" type="Marker2D" parent="{skel_node_path}"]',
                     f'position = Vector2({sx:.1f}, {sy:.1f})',
                     "",
                 ]
@@ -962,36 +1033,360 @@ def generate_godot_skeleton2d_tscn(
 
     sub_lines: list[str] = []
     num_sub_resources = 0
+    lib_id = f"AnimationLibrary_{id_suffix}" if id_suffix else "AnimationLibrary_main"
     if include_animations and bone_records:
         sub_lines, num_sub_resources = _generate_rig_animation_subresources(
             bone_records,
             facing=facing,
             char_height=char_height,
             is_skinned_mesh=False,
+            id_suffix=id_suffix,
         )
         node_lines.extend(
             [
-                '[node name="AnimationPlayer" type="AnimationPlayer" parent="."]',
+                f'[node name="AnimationPlayer" type="AnimationPlayer" parent="{parent_node}"]',
                 'libraries = {',
-                '&"": SubResource("AnimationLibrary_main")',
+                f'&"": SubResource("{lib_id}")',
                 '}',
                 'autoplay = "idle"',
                 "",
             ]
         )
     else:
-        node_lines.extend(['[node name="AnimationPlayer" type="AnimationPlayer" parent="."]', ""])
+        node_lines.extend([f'[node name="AnimationPlayer" type="AnimationPlayer" parent="{parent_node}"]', ""])
 
+    return node_lines, sub_lines, num_sub_resources
+
+
+def generate_godot_skeleton2d_tscn(
+    character_name: str,
+    parts_meta: list[dict[str, Any]],
+    slots_meta: list[dict[str, Any]],
+    godot_res_dir: str = "res://assets/rigs",
+    facing: str = "side_right",
+    include_animations: bool = True,
+) -> str:
+    """Generate a valid Godot 4 Skeleton2D + Bone2D + Sprite2D + Marker2D + AnimationPlayer .tscn file."""
+    safe_char = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in character_name.strip()) or "Character"
+    res_dir = godot_res_dir.rstrip("/")
+
+    ext_lines: list[str] = []
+    part_ext_id: dict[str, str] = {}
+    for idx, part in enumerate(parts_meta, start=1):
+        ext_id = f"{idx}_{part['id']}"
+        part_ext_id[part["id"]] = ext_id
+        ext_lines.append(f'[ext_resource type="Texture2D" path="{res_dir}/parts/{part["file"]}" id="{ext_id}"]')
+
+    view_nodes, sub_lines, num_sub_resources = _build_skeleton_view_block(
+        ".",
+        ".",
+        parts_meta,
+        slots_meta,
+        part_ext_id,
+        facing=facing,
+        include_animations=include_animations,
+        id_suffix="",
+    )
+    node_lines = [f'[node name="{safe_char}Rig" type="Node2D"]', "", *view_nodes]
     load_steps = len(ext_lines) + num_sub_resources + 1
-    lines: list[str] = [
-        f'[gd_scene load_steps={load_steps} format=3]',
-        "",
-        *ext_lines,
-        "",
-        *sub_lines,
-        *node_lines,
+    return "\n".join([f'[gd_scene load_steps={load_steps} format=3]', "", *ext_lines, "", *sub_lines, *node_lines])
+
+
+def generate_paperdoll_controller_gd(
+    character_name: str,
+    res_dir: str = "res://assets/rigs",
+) -> str:
+    """Generate a Godot 4 Don't-Starve-style PaperDoll controller script (OverrideSymbol + 3-View Facing + Aim)."""
+    clean_res = res_dir.rstrip("/")
+    return f'''extends Node2D
+## {character_name} - Don't Starve style 3-View PaperDoll + OverrideSymbol controller (auto-generated by SpriteFlow Studio)
+
+@export var builds_dir: String = "{clean_res}/builds"
+@export var paper_flip_enabled: bool = true
+@export var paper_flip_duration: float = 0.08
+
+var current_view: String = "side"
+var current_flip_h: bool = false
+var current_action: String = "idle"
+var active_build_id: String = ""
+
+var _view_nodes: Dictionary = {{}}
+var _view_anims: Dictionary = {{}}
+var _symbol_sprites: Dictionary = {{}} # key: "view:symbol" -> Array[Sprite2D]
+var _default_sprite_state: Dictionary = {{}} # sprite_id -> {{texture, offset, scale, rotation}}
+var _aim_bones: Dictionary = {{}} # view -> Array[Bone2D]
+var _flip_tween: Tween = null
+
+
+func _ready() -> void:
+\t_index_hierarchy()
+\t_apply_initial_view()
+
+
+func _index_hierarchy() -> void:
+\t_view_nodes.clear()
+\t_view_anims.clear()
+\t_symbol_sprites.clear()
+\t_default_sprite_state.clear()
+\t_aim_bones.clear()
+
+\tfor v_key in ["front", "side", "back"]:
+\t\tvar vn := get_node_or_null("Facing_" + v_key) as Node2D
+\t\tif vn != null:
+\t\t\t_view_nodes[v_key] = vn
+\t\t\tvar ap := vn.get_node_or_null("AnimationPlayer") as AnimationPlayer
+\t\t\tif ap != null:
+\t\t\t\t_view_anims[v_key] = ap
+\t\t\t_scan_view_node(v_key, vn)
+
+\t# Fallback for single-view Skeleton2D scenes
+\tif _view_nodes.is_empty():
+\t\tvar ap_single := get_node_or_null("AnimationPlayer") as AnimationPlayer
+\t\tif ap_single != null:
+\t\t\t_view_anims["side"] = ap_single
+\t\t_view_nodes["side"] = self
+\t\t_scan_view_node("side", self)
+
+
+func _scan_view_node(view_key: String, root_node: Node) -> void:
+\tvar stack: Array[Node] = [root_node]
+\twhile not stack.is_empty():
+\t\tvar n: Node = stack.pop_back()
+\t\tif n is Sprite2D:
+\t\t\tvar sp := n as Sprite2D
+\t\t\t_default_sprite_state[sp.get_instance_id()] = {{
+\t\t\t\t"texture": sp.texture,
+\t\t\t\t"offset": sp.offset,
+\t\t\t\t"scale": sp.scale,
+\t\t\t\t"rotation": sp.rotation,
+\t\t\t}}
+\t\t\tif sp.has_meta("symbol"):
+\t\t\t\tvar sym := str(sp.get_meta("symbol")).strip_edges()
+\t\t\t\tif not sym.is_empty():
+\t\t\t\t\tvar k := "%s:%s" % [view_key, sym]
+\t\t\t\t\tvar arr: Array = _symbol_sprites.get(k, [])
+\t\t\t\t\tarr.append(sp)
+\t\t\t\t\t_symbol_sprites[k] = arr
+\t\telif n is Bone2D:
+\t\t\tvar bname := n.name.to_lower()
+\t\t\tif "arm_front" in bname or "arm_r" in bname:
+\t\t\t\tvar barr: Array = _aim_bones.get(view_key, [])
+\t\t\t\tbarr.append(n)
+\t\t\t\t_aim_bones[view_key] = barr
+\t\tfor ch in n.get_children():
+\t\t\tstack.append(ch)
+
+
+func _apply_initial_view() -> void:
+\tfor k in _view_nodes:
+\t\tvar vn := _view_nodes[k] as Node2D
+\t\tif vn != null and vn.visible:
+\t\t\tcurrent_view = k
+\t\t\tbreak
+\tif not _view_nodes.has(current_view) and not _view_nodes.is_empty():
+\t\tcurrent_view = str(_view_nodes.keys()[0])
+\tset_facing_name(current_view, false)
+
+
+func set_facing_vector(dir: Vector2) -> void:
+\tif dir.length_squared() < 0.0001:
+\t\treturn
+\tvar target_view := current_view
+\tvar target_flip := current_flip_h
+\tif absf(dir.y) > absf(dir.x) * 1.15:
+\t\tif dir.y < 0.0 and _view_nodes.has("back"):
+\t\t\ttarget_view = "back"
+\t\t\ttarget_flip = false
+\t\telif dir.y >= 0.0 and _view_nodes.has("front"):
+\t\t\ttarget_view = "front"
+\t\t\ttarget_flip = false
+\t\telif _view_nodes.has("side"):
+\t\t\ttarget_view = "side"
+\t\t\ttarget_flip = dir.x < 0.0
+\telse:
+\t\tif _view_nodes.has("side"):
+\t\t\ttarget_view = "side"
+\t\ttarget_flip = dir.x < 0.0
+\tset_facing_name(target_view, target_flip)
+
+
+func set_facing_name(view_name: String, flip_h: bool = false) -> void:
+\tvar resolved := view_name if _view_nodes.has(view_name) else current_view
+\tvar view_changed := resolved != current_view
+\tvar flip_changed := flip_h != current_flip_h
+\tcurrent_view = resolved
+\tcurrent_flip_h = flip_h
+
+\tfor k in _view_nodes:
+\t\tvar vn := _view_nodes[k] as Node2D
+\t\tif vn != self:
+\t\t\tvn.visible = (k == current_view)
+
+\tvar active_node := _view_nodes.get(current_view, self) as Node2D
+\tif active_node != null:
+\t\tvar target_sx := -1.0 if flip_h else 1.0
+\t\tif paper_flip_enabled and (view_changed or flip_changed):
+\t\t\tif _flip_tween != null and _flip_tween.is_valid():
+\t\t\t\t_flip_tween.kill()
+\t\t\tactive_node.scale.x = 0.25 * target_sx
+\t\t\t_flip_tween = create_tween()
+\t\t\t_flip_tween.tween_property(active_node, "scale:x", target_sx, paper_flip_duration)
+\t\telse:
+\t\t\tactive_node.scale.x = target_sx
+
+\tif view_changed and not current_action.is_empty():
+\t\tplay_action(current_action)
+
+
+func play_action(action_name: String) -> void:
+\tcurrent_action = action_name
+\tvar ap := _view_anims.get(current_view) as AnimationPlayer
+\tif ap == null:
+\t\treturn
+\tif ap.has_animation(action_name) and ap.current_animation != action_name:
+\t\tap.play(action_name)
+
+
+func set_aim_angle(local_rad: float) -> void:
+\tvar clamped := clampf(local_rad, -0.45, 0.45)
+\tfor b in _aim_bones.get(current_view, []):
+\t\tif b is Bone2D:
+\t\t\t(b as Bone2D).rotation = clamped * (-1.0 if current_flip_h else 1.0)
+\t\t\tbreak
+
+
+func override_symbol(symbol: String, tex: Texture2D, offset_delta: Vector2 = Vector2.ZERO, scale_mul: float = 1.0, rot_deg: float = 0.0, view_filter: String = "") -> void:
+\tfor k in _symbol_sprites:
+\t\tvar parts: PackedStringArray = str(k).split(":")
+\t\tif parts.size() != 2 or parts[1] != symbol:
+\t\t\tcontinue
+\t\tif not view_filter.is_empty() and parts[0] != view_filter:
+\t\t\tcontinue
+\t\tfor sp in _symbol_sprites[k]:
+\t\t\tvar s := sp as Sprite2D
+\t\t\tvar st: Dictionary = _default_sprite_state.get(s.get_instance_id(), {{}})
+\t\t\ts.texture = tex
+\t\t\ts.offset = Vector2(st.get("offset", Vector2.ZERO)) + offset_delta
+\t\t\ts.scale = Vector2(st.get("scale", Vector2.ONE)) * maxf(0.1, scale_mul)
+\t\t\ts.rotation = float(st.get("rotation", 0.0)) + deg_to_rad(rot_deg)
+
+
+func clear_override_symbol(symbol: String) -> void:
+\tfor k in _symbol_sprites:
+\t\tvar parts: PackedStringArray = str(k).split(":")
+\t\tif parts.size() != 2 or parts[1] != symbol:
+\t\t\tcontinue
+\t\tfor sp in _symbol_sprites[k]:
+\t\t\tvar s := sp as Sprite2D
+\t\t\tvar st: Dictionary = _default_sprite_state.get(s.get_instance_id(), {{}})
+\t\t\tif st.is_empty():
+\t\t\t\tcontinue
+\t\t\ts.texture = st["texture"]
+\t\t\ts.offset = st["offset"]
+\t\t\ts.scale = st["scale"]
+\t\t\ts.rotation = st["rotation"]
+
+
+func clear_build() -> void:
+\tactive_build_id = ""
+\tfor k in _symbol_sprites:
+\t\tvar parts: PackedStringArray = str(k).split(":")
+\t\tif parts.size() == 2:
+\t\t\tclear_override_symbol(parts[1])
+
+
+func apply_build(build_id: String) -> bool:
+\tif build_id.is_empty():
+\t\tclear_build()
+\t\treturn true
+\tvar json_path := builds_dir.path_join(build_id + ".json")
+\tif not FileAccess.file_exists(json_path):
+\t\treturn false
+\tvar parsed = JSON.parse_string(FileAccess.get_file_as_string(json_path))
+\tif not (parsed is Dictionary):
+\t\treturn false
+\tclear_build()
+\tactive_build_id = build_id
+\tvar overrides: Dictionary = parsed.get("overrides", {{}})
+\tfor ok in overrides:
+\t\tvar ov: Dictionary = overrides[ok]
+\t\tvar tex_res := builds_dir.path_join(str(ov.get("file", "")))
+\t\tvar tex := load(tex_res) as Texture2D
+\t\tif tex != null:
+\t\t\toverride_symbol(
+\t\t\t\tstr(ov.get("symbol", "")),
+\t\t\t\ttex,
+\t\t\t\tVector2(float(ov.get("offset_x", 0.0)), float(ov.get("offset_y", 0.0))),
+\t\t\t\tfloat(ov.get("scale", 1.0)),
+\t\t\t\tfloat(ov.get("rot_deg", 0.0)),
+\t\t\t\tstr(ov.get("view", ""))
+\t\t\t)
+\treturn true
+'''
+
+
+def generate_godot_multiview_paperdoll_tscn(
+    character_name: str,
+    views_dict: dict[str, dict[str, Any]],
+    godot_res_dir: str = "res://assets/rigs",
+    script_filename: str = "character_paperdoll.gd",
+    include_animations: bool = True,
+) -> str:
+    """Generate a single Godot 4 PaperDoll .tscn containing Facing_front / Facing_side / Facing_back skeletons."""
+    safe_char = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in character_name.strip()) or "Character"
+    res_dir = godot_res_dir.rstrip("/")
+
+    ext_lines: list[str] = [
+        f'[ext_resource type="Script" path="{res_dir}/{script_filename}" id="1_paperdoll"]',
     ]
-    return "\n".join(lines)
+    sub_lines: list[str] = []
+    total_subs = 0
+
+    populated_order = [vk for vk in ("front", "side", "back") if (views_dict.get(vk) or {}).get("parts")]
+    default_view = "side" if "side" in populated_order else (populated_order[0] if populated_order else "side")
+
+    node_lines: list[str] = [
+        f'[node name="{safe_char}PaperDoll" type="Node2D"]',
+        'script = ExtResource("1_paperdoll")',
+        "",
+    ]
+
+    tex_counter = 2
+    for vk in populated_order:
+        vd = views_dict[vk]
+        v_parts = vd.get("parts", [])
+        v_slots = vd.get("slots", [])
+        v_facing = vd.get("facing", "front" if vk == "front" else ("back" if vk == "back" else "side_right"))
+
+        part_ext_id: dict[str, str] = {}
+        for part in v_parts:
+            ext_id = f"{tex_counter}_{vk}_{part['id']}"
+            tex_counter += 1
+            part_ext_id[part["id"]] = ext_id
+            ext_lines.append(f'[ext_resource type="Texture2D" path="{res_dir}/parts/{part["file"]}" id="{ext_id}"]')
+
+        node_name = f"Facing_{vk}"
+        node_lines.append(f'[node name="{node_name}" type="Node2D" parent="."]')
+        if vk != default_view:
+            node_lines.append("visible = false")
+        node_lines.append("")
+
+        v_nodes, v_subs, v_num_subs = _build_skeleton_view_block(
+            node_name,
+            node_name,
+            v_parts,
+            v_slots,
+            part_ext_id,
+            facing=v_facing,
+            include_animations=include_animations,
+            id_suffix=vk,
+        )
+        node_lines.extend(v_nodes)
+        sub_lines.extend(v_subs)
+        total_subs += v_num_subs
+
+    load_steps = len(ext_lines) + total_subs + 1
+    return "\n".join([f'[gd_scene load_steps={load_steps} format=3]', "", *ext_lines, "", *sub_lines, *node_lines])
 
 
 def generate_godot_skinned_mesh_tscn(
@@ -1194,12 +1589,15 @@ def export_rig_bundle(
     godot_project_dir: str = "",
     export_mode: str = "auto",
     include_animations: bool = True,
+    builds_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Export 2D skeletal parts or Polygon2D skinned mesh + Godot 4 .tscn + metadata."""
+    """Export 2D skeletal parts, Polygon2D skinned mesh, or 3-View PaperDoll + Builds + Godot 4 .tscn."""
     parts_meta = rig_data.get("parts", [])
     slots_meta = rig_data.get("slots", [])
     skinned_mesh = rig_data.get("skinned_mesh")
     facing = rig_data.get("facing", "side_right")
+    views_raw = rig_data.get("views") or {}
+    builds_meta = rig_data.get("builds") or []
 
     if export_mode == "auto":
         resolved_mode = rig_data.get("rig_mode") or ("skinned_mesh" if (not parts_meta and skinned_mesh) else "parts")
@@ -1208,8 +1606,27 @@ def export_rig_bundle(
 
     safe_char = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in character_name.strip()) or "character"
     tscn_name = f"{safe_char}_rig.tscn"
+    script_name = f"{safe_char}_paperdoll.gd"
+    anim_list = ["RESET", "idle", "walk", "attack", "attack_ranged"] if include_animations else []
     sync_files: dict[str, bytes] = {}
     out_zip_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _collect_build_files() -> tuple[dict[str, bytes], list[dict[str, Any]]]:
+        out_files: dict[str, bytes] = {}
+        exported_builds: list[dict[str, Any]] = []
+        for b in builds_meta:
+            bid = str(b.get("id") or "").strip()
+            if not bid:
+                continue
+            b_copy = {"id": bid, "name": b.get("name", bid), "overrides": b.get("overrides", {})}
+            exported_builds.append(b_copy)
+            out_files[f"builds/{bid}.json"] = json.dumps(b_copy, ensure_ascii=False, indent=2).encode("utf-8")
+            if builds_dir is not None:
+                for ov in (b.get("overrides") or {}).values():
+                    fname = ov.get("file")
+                    if fname and (builds_dir / fname).exists():
+                        out_files[f"builds/{fname}"] = (builds_dir / fname).read_bytes()
+        return out_files, exported_builds
 
     if resolved_mode == "skinned_mesh":
         if not skinned_mesh or not skinned_mesh.get("vertices") or not skinned_mesh.get("bones"):
@@ -1235,7 +1652,7 @@ def export_rig_bundle(
             "facing": facing,
             "tscn_file": tscn_name,
             "godot_res_dir": godot_res_dir.rstrip("/"),
-            "animations": ["RESET", "idle", "walk", "attack"] if include_animations else [],
+            "animations": anim_list,
             "vertex_count": len(skinned_mesh.get("vertices", [])),
             "triangle_count": len(skinned_mesh.get("triangles", [])),
             "bone_count": len(skinned_mesh.get("bones", [])),
@@ -1252,9 +1669,56 @@ def export_rig_bundle(
             f"parts/{tex_file}": tex_bytes,
         }
         with zipfile.ZipFile(out_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(tscn_name, tscn_bytes)
-            zf.writestr("rig_metadata.json", meta_bytes)
-            zf.writestr(f"parts/{tex_file}", tex_bytes)
+            for k, v in sync_files.items():
+                zf.writestr(k, v)
+    elif resolved_mode == "multiview":
+        views_export: dict[str, dict[str, Any]] = {}
+        for vk in ("front", "side", "back"):
+            vd = views_raw.get(vk)
+            if vd and vd.get("parts"):
+                views_export[vk] = vd
+        if not views_export and parts_meta:
+            fallback_vk = "front" if facing == "front" else ("back" if facing == "back" else "side")
+            views_export[fallback_vk] = {"facing": facing, "parts": parts_meta, "slots": slots_meta}
+        if not views_export:
+            raise ValueError("当前项目还没有可用的朝向拆件数据")
+
+        tscn_text = generate_godot_multiview_paperdoll_tscn(
+            character_name=safe_char,
+            views_dict=views_export,
+            godot_res_dir=godot_res_dir,
+            script_filename=script_name,
+            include_animations=include_animations,
+        )
+        script_text = generate_paperdoll_controller_gd(safe_char, godot_res_dir)
+        build_files, exported_builds = _collect_build_files()
+
+        meta_out = {
+            "character": safe_char,
+            "export_mode": "multiview",
+            "views": list(views_export.keys()),
+            "tscn_file": tscn_name,
+            "script_file": script_name,
+            "godot_res_dir": godot_res_dir.rstrip("/"),
+            "animations": anim_list,
+            "builds": exported_builds,
+            "bone_count": sum(len(vd.get("parts", [])) for vd in views_export.values()),
+        }
+        sync_files = {
+            tscn_name: tscn_text.encode("utf-8"),
+            script_name: script_text.encode("utf-8"),
+            "rig_metadata.json": json.dumps(meta_out, ensure_ascii=False, indent=2).encode("utf-8"),
+            **build_files,
+        }
+        for vd in views_export.values():
+            for part in vd.get("parts", []):
+                pf = parts_dir / part["file"]
+                if pf.exists():
+                    sync_files[f"parts/{part['file']}"] = pf.read_bytes()
+
+        with zipfile.ZipFile(out_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for k, v in sync_files.items():
+                zf.writestr(k, v)
     else:
         if not parts_meta:
             raise ValueError("当前项目还没有拆件骨骼数据")
@@ -1266,32 +1730,35 @@ def export_rig_bundle(
             facing=facing,
             include_animations=include_animations,
         )
+        script_text = generate_paperdoll_controller_gd(safe_char, godot_res_dir)
+        build_files, exported_builds = _collect_build_files()
         meta_out = {
             "character": safe_char,
             "export_mode": "parts",
             "facing": facing,
             "tscn_file": tscn_name,
+            "script_file": script_name,
             "godot_res_dir": godot_res_dir.rstrip("/"),
-            "animations": ["RESET", "idle", "walk", "attack"] if include_animations else [],
+            "animations": anim_list,
             "bone_count": len(parts_meta),
             "parts": parts_meta,
             "slots": slots_meta,
+            "builds": exported_builds,
         }
-        tscn_bytes = tscn_text.encode("utf-8")
-        meta_bytes = json.dumps(meta_out, ensure_ascii=False, indent=2).encode("utf-8")
         sync_files = {
-            tscn_name: tscn_bytes,
-            "rig_metadata.json": meta_bytes,
+            tscn_name: tscn_text.encode("utf-8"),
+            script_name: script_text.encode("utf-8"),
+            "rig_metadata.json": json.dumps(meta_out, ensure_ascii=False, indent=2).encode("utf-8"),
+            **build_files,
         }
+        for part in parts_meta:
+            pf = parts_dir / part["file"]
+            if pf.exists():
+                sync_files[f"parts/{part['file']}"] = pf.read_bytes()
+
         with zipfile.ZipFile(out_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(tscn_name, tscn_bytes)
-            zf.writestr("rig_metadata.json", meta_bytes)
-            for part in parts_meta:
-                pf = parts_dir / part["file"]
-                if pf.exists():
-                    pbytes = pf.read_bytes()
-                    zf.writestr(f"parts/{part['file']}", pbytes)
-                    sync_files[f"parts/{part['file']}"] = pbytes
+            for k, v in sync_files.items():
+                zf.writestr(k, v)
 
     written = _sync_files_to_godot(godot_project_dir, godot_res_dir, sync_files)
     meta_out["written_to_godot"] = written

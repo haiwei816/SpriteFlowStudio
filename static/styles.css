@@ -473,3 +473,35 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 }
 .ga-cand-name { word-break: break-all; color: var(--text); font-weight: 600; }
 .ga-cand-tag { color: var(--success); font-weight: 700; }
+
+.rig-view-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  flex-wrap: wrap; margin-bottom: 8px; padding: 6px 8px;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
+}
+.rig-view-tabs { display: flex; gap: 4px; align-items: center; }
+.rig-view-tab {
+  background: transparent; border: 1px solid var(--border); color: var(--muted);
+  display: inline-flex; align-items: center; gap: 5px;
+}
+.rig-view-tab.active {
+  background: rgba(76, 194, 255, 0.16); border-color: var(--accent); color: var(--text); font-weight: 700;
+}
+.rig-view-dot {
+  width: 7px; height: 7px; border-radius: 50%; background: #4b5563; display: inline-block;
+}
+.rig-view-dot.ready { background: var(--success); box-shadow: 0 0 6px rgba(52, 211, 153, 0.7); }
+#btnRigPlaytest.active {
+  background: rgba(52, 211, 153, 0.18); border-color: var(--success); color: var(--success); font-weight: 700;
+}
+
+.rig-builds-card {
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
+  padding: 8px 10px; margin-bottom: 10px;
+}
+.rig-build-row {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.rig-ov-status {
+  font-size: 11px; color: var(--muted); margin-left: auto;
+}

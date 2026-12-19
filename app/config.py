@@ -134,6 +134,10 @@ CAMERA_VIEW_PRESETS = {
         "label": "正对屏幕 · 纸片人正面 (饥荒/2.5D 推荐)",
         "en": "full-body 2D front-facing view looking directly straight toward the camera like a flat paper standee",
     },
+    "back_facing": {
+        "label": "正背面 · 纸片人背面 (Back / Up · 三视图)",
+        "en": "full-body 2D back-facing rear view looking away from the camera like a flat paper standee",
+    },
     "side_right": {
         "label": "横版侧面 · 朝右 (平台/动作推荐)",
         "en": "full-body 2D orthographic side-profile view facing right",
