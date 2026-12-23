@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -185,6 +185,10 @@ class RigPresetSaveBody(BaseModel):
     parts: list[dict[str, Any]] | None = None
     slots: list[dict[str, Any]] | None = None
     bones: list[dict[str, Any]] | None = None
+
+
+class RigPresetLoadBody(BaseModel):
+    rig_mode: str | None = None
 
 
 class RigRecomputeWeightsBody(BaseModel):
@@ -925,13 +929,17 @@ def _facing_to_view_key(facing: str) -> str:
 
 def _default_symbol_for_part_name(name: str) -> str:
     n = (name or "").strip().lower()
-    if n in ("swap_hat", "swap_body", "swap_back", "swap_weapon"):
+    if n in ("swap_hat", "swap_body", "swap_back", "swap_weapon", "swap_offhand", "swap_face"):
         return n
+    if "face" in n or "eye" in n or "mouth" in n or "expr" in n:
+        return "swap_face"
+    if "offhand" in n or "shield" in n or "mug" in n or "cup" in n or "flask" in n:
+        return "swap_offhand"
     if "hat" in n or "helmet" in n or "crown" in n:
         return "swap_hat"
     if "weapon" in n or "sword" in n or "gun" in n or "staff" in n:
         return "swap_weapon"
-    if "cape" in n or "cloak" in n or "scabbard" in n or "backpack" in n:
+    if "cape" in n or "cloak" in n or "scabbard" in n or "backpack" in n or "barrel" in n:
         return "swap_back"
     return ""
 
@@ -1528,7 +1536,11 @@ def api_rig_save_preset(project_id: str, body: RigPresetSaveBody) -> dict[str, A
 
 
 @app.post("/api/projects/{project_id}/rig/presets/{preset_id}/load")
-def api_rig_load_preset(project_id: str, preset_id: str) -> dict[str, Any]:
+def api_rig_load_preset(
+    project_id: str,
+    preset_id: str,
+    body: RigPresetLoadBody | None = Body(default=None),
+) -> dict[str, Any]:
     """Restore a saved rig preset onto the active rig configuration without losing image file links."""
     try:
         proj = get_project(project_id)
@@ -1541,7 +1553,11 @@ def api_rig_load_preset(project_id: str, preset_id: str) -> dict[str, Any]:
     if entry is None:
         raise HTTPException(status_code=404, detail=f"找不到保存方案: {preset_id}")
 
-    rig["rig_mode"] = entry.get("rig_mode") or rig.get("rig_mode", "parts")
+    req_mode = (body.rig_mode or "").strip() if body else ""
+    if req_mode in ("parts", "skinned_mesh"):
+        rig["rig_mode"] = req_mode
+    else:
+        rig["rig_mode"] = entry.get("rig_mode") or rig.get("rig_mode", "parts")
     rig["facing"] = entry.get("facing") or rig.get("facing", "side_right")
     rig["slots"] = copy.deepcopy(entry.get("slots", []))
 
@@ -1563,6 +1579,8 @@ def api_rig_load_preset(project_id: str, preset_id: str) -> dict[str, Any]:
             else:
                 restored_parts.append(copy.deepcopy(sp))
         rig["parts"] = restored_parts
+    else:
+        rig["parts"] = []
 
     saved_bones = entry.get("bones") or []
     sm = rig.get("skinned_mesh")

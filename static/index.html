@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SpriteFlow Studio · 2D 游戏动作素材工作台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%2354c9ff'/%3E%3Crect x='23' y='23' width='18' height='18' rx='3' transform='rotate(45 32 32)' fill='none' stroke='%2307141f' stroke-width='5'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -11,35 +12,106 @@
     <div class="brand">
       <span class="brand-dot"></span>
       <div>
-        <h1>SpriteFlow Studio</h1>
-        <p class="subtitle">单图立绘 → Google Flow / Veo 视频 → 绿幕 AI 抠图 → Godot / Unity / UE 序列帧</p>
+        <div class="brand-name">SpriteFlow Studio</div>
+        <p class="subtitle">2D 动作素材与骨骼绑定工作台</p>
       </div>
     </div>
 
     <div class="topbar-controls">
-      <select id="projectSelect" title="选择角色项目"></select>
+      <div class="project-switcher">
+        <span class="control-caption">当前角色</span>
+        <select id="projectSelect" title="选择角色项目"></select>
+      </div>
+      <button id="btnFeatureSearch" class="btn btn-outline topbar-search" type="button" title="搜索全部功能 (Ctrl+K)">
+        <span>查找功能</span><kbd>Ctrl K</kbd>
+      </button>
       <button id="btnNewProject" class="btn btn-primary">+ 新建角色</button>
       <button id="btnDeleteProject" class="btn btn-ghost" title="删除当前项目">删除</button>
       <button id="btnOpenSettings" class="btn btn-outline">⚙ API / 引擎设置</button>
     </div>
   </header>
 
-  <nav class="step-tabs">
-    <button class="tab-btn active" data-tab="step1">1. 立绘预处理 &amp; Flow 提示词</button>
-    <button class="tab-btn" data-tab="step2">2. 视频导入 &amp; 绿幕/特效抠图</button>
-    <button class="tab-btn" data-tab="step3">3. 选帧 · 遮罩精修 · 键盘试玩</button>
-    <button class="tab-btn" data-tab="step4">4. 导出 &amp; MultiMesh 合图</button>
-    <button class="tab-btn" data-tab="step5">5. 立牌 / 图标批处理</button>
-    <button class="tab-btn" data-tab="step6">6. 2D 拆件骨骼绑定</button>
-    <button class="tab-btn" data-tab="step7">7. 游戏槽位筛选 &amp; 一键导入</button>
-  </nav>
+  <div id="toast" class="toast hidden" role="status"></div>
 
-  <div id="toast" class="toast hidden"></div>
+  <div class="app-shell">
+    <nav class="step-tabs side-nav" aria-label="功能导航">
+      <div class="side-search">
+        <button id="btnFeatureSearchSide" class="feature-search-btn" type="button">
+          <span class="search-icon" aria-hidden="true">⌕</span>
+          <span>搜索功能…</span>
+          <kbd>Ctrl K</kbd>
+        </button>
+      </div>
 
-  <main class="container">
+      <div class="nav-group">
+        <div class="nav-group-title">序列帧主流程</div>
+        <button class="tab-btn active" data-tab="step1">
+          <span class="nav-index">01</span>
+          <span class="nav-copy"><strong>立绘与提示词</strong><small>预处理 · Flow 提示词</small></span>
+          <span class="nav-badge" data-nav-badge="step1"></span>
+        </button>
+        <button class="tab-btn" data-tab="step2">
+          <span class="nav-index">02</span>
+          <span class="nav-copy"><strong>视频抠图拆帧</strong><small>绿幕 / 特效透明通道</small></span>
+          <span class="nav-badge" data-nav-badge="step2"></span>
+        </button>
+        <button class="tab-btn" data-tab="step3">
+          <span class="nav-index">03</span>
+          <span class="nav-copy"><strong>选帧 · 精修 · 试玩</strong><small>筛选帧 · 遮罩 · 键盘试玩</small></span>
+          <span class="nav-badge" data-nav-badge="step3"></span>
+        </button>
+        <button class="tab-btn" data-tab="step4">
+          <span class="nav-index">04</span>
+          <span class="nav-copy"><strong>动作导出</strong><small>序列帧 · 图集 · MultiMesh</small></span>
+          <span class="nav-badge" data-nav-badge="step4"></span>
+        </button>
+      </div>
+
+      <div class="nav-group">
+        <div class="nav-group-title">骨骼与发布</div>
+        <button class="tab-btn" data-tab="step6">
+          <span class="nav-index">05</span>
+          <span class="nav-copy"><strong>2D 骨骼绑定</strong><small>拆件 · 蒙皮 · 方案 · Godot</small></span>
+          <span class="nav-badge" data-nav-badge="step6"></span>
+        </button>
+        <button class="tab-btn" data-tab="step7">
+          <span class="nav-index">06</span>
+          <span class="nav-copy"><strong>游戏槽位导入</strong><small>筛选槽位 · 预览 · 替换</small></span>
+          <span class="nav-badge" data-nav-badge="step7"></span>
+        </button>
+      </div>
+
+      <div class="nav-group">
+        <div class="nav-group-title">素材工具</div>
+        <button class="tab-btn" data-tab="step5">
+          <span class="nav-index">07</span>
+          <span class="nav-copy"><strong>立牌 / 图标批处理</strong><small>批量去背 · 规格归一</small></span>
+          <span class="nav-badge" data-nav-badge="step5"></span>
+        </button>
+      </div>
+
+      <div class="sidebar-tip">
+        <strong>找不到功能？</strong>
+        <span>按 <kbd>Ctrl K</kbd> 搜索功能名称，回车即可跳转并高亮。</span>
+      </div>
+    </nav>
+
+    <div class="workspace-main">
+      <main class="container">
+        <section id="pageGuide" class="page-guide" aria-live="polite">
+          <div class="page-guide-copy">
+            <div id="guideStep" class="page-eyebrow">01 / 04 · 序列帧主流程</div>
+            <h1 id="guideTitle">立绘准备与提示词</h1>
+            <p id="guideDesc">先生成或上传角色立绘，完成留白预处理，再复制提示词到 Google Flow 生成动作视频。</p>
+          </div>
+          <div class="page-guide-actions">
+            <div id="guideStatus" class="guide-status"></div>
+            <button id="btnGuideNext" class="btn btn-primary" type="button">下一步：导入视频并抠图 →</button>
+          </div>
+        </section>
     <!-- STEP 1 -->
     <section id="tab-step1" class="tab-panel active">
-      <div class="card" style="margin-bottom: 16px;">
+      <div id="charPromptCard" class="card" style="margin-bottom: 16px;">
         <h2>0. 角色立绘出图（Google Flow · Banana 3 提示词 / 预留 API）</h2>
         <p class="hint">先在 Google Flow 中用 <b>Banana 3</b> 生成规范的 2D 纯色背景角色立绘（或基于现有立绘改姿势关键帧），再下载到下方进行 1024×1024 留白对齐与 Veo 生视频。</p>
 
@@ -110,7 +182,7 @@
       </div>
 
       <div class="grid-2">
-        <div class="card">
+        <div id="preprocessCard" class="card">
           <h2>角色立绘预处理（防出画构图）</h2>
           <p class="hint">自动提取角色主体并缩放到 ≤ 512px，放进 1024×1024 纯色幕布，默认上方留 2/3 空间给跳跃/挥砍动作。</p>
 
@@ -171,7 +243,7 @@
           <div id="prepMetaInfo" class="meta-bar"></div>
         </div>
 
-        <div class="card">
+        <div id="flowPromptCard" class="card">
           <h2>Google Flow 提示词生成器 &amp; 预留 API 调用</h2>
 
           <div class="grid-2-compact">
@@ -247,7 +319,7 @@
     <!-- STEP 2 -->
     <section id="tab-step2" class="tab-panel">
       <div class="grid-2">
-        <div class="card">
+        <div id="videoImportCard" class="card">
           <h2>导入 Flow 绿幕视频 &amp; 拆帧抠图</h2>
 
           <div class="form-row">
@@ -350,7 +422,7 @@
           <div id="videoProcessMeta" class="meta-bar"></div>
         </div>
 
-        <div class="card">
+        <div id="videoPreviewCard" class="card">
           <h2>当前导入视频预览</h2>
           <video id="videoPreview" controls loop playsinline class="video-player"></video>
           <div class="mini-label" style="margin-top:12px;">最近抠图结果速览（点击进入步骤 3 精细修边与试玩）</div>
@@ -365,7 +437,7 @@
     <!-- STEP 3 -->
     <section id="tab-step3" class="tab-panel">
       <div class="grid-workbench">
-        <div class="card">
+        <div id="frameSelectCard" class="card">
           <div class="card-header-row">
             <h2>序列帧筛选（当前动作：<span id="lblCurrentAction">-</span>）</h2>
             <div class="btn-row">
@@ -378,7 +450,7 @@
           <div id="frameGrid" class="frame-grid"></div>
         </div>
 
-        <div class="card">
+        <div id="previewPlaytestCard" class="card">
           <h2>动画预览 &amp; 键盘试玩区</h2>
           <div class="preview-stage-wrap">
             <canvas id="previewCanvas" width="420" height="360"></canvas>
@@ -436,7 +508,7 @@
     <!-- STEP 4 -->
     <section id="tab-step4" class="tab-panel">
       <div class="grid-2">
-        <div class="card">
+        <div id="exportCard" class="card">
           <h2>导出 Godot / Unity / UE 动作资产包</h2>
           <p class="hint">打包内容：透明 PNG 序列帧 + 统一尺寸精灵图集 (Sprite Sheet) + <b>Godot 4 `.tres` SpriteFrames 资源</b> + 含 Unity Multiple / UE Paper2D 切片坐标的 `metadata.json`。</p>
 
@@ -486,7 +558,7 @@
           </div>
         </div>
 
-        <div class="card">
+        <div id="exportResultCard" class="card">
           <h2>导出结果与引擎接入信息</h2>
           <div id="exportResultBox" class="export-result">
             <p class="hint">点击左侧按钮后，这里会显示图集规格、Godot 4 `.tres` / MultiMesh JSON 路径以及直接下载链接。</p>
@@ -498,7 +570,7 @@
     <!-- STEP 5: STATIC BATCH -->
     <section id="tab-step5" class="tab-panel">
       <div class="grid-2">
-        <div class="card">
+        <div id="batchCard" class="card">
           <h2>批量立牌 / 组件图标去背与规格归一</h2>
           <p class="hint">适用于一次性处理 128×128 图标、采集立牌、武器侧视图或鸡尾酒分层杯型：自动抠图、可选统一深褐外描边（<code>#3A2A1E</code>）、居中缩放并导出 ZIP 或直写 Godot。</p>
 
@@ -555,7 +627,7 @@
           </div>
         </div>
 
-        <div class="card">
+        <div id="batchResultCard" class="card">
           <h2>批处理结果预览</h2>
           <div id="batchResultMeta" class="meta-bar" style="margin-top:0; margin-bottom:10px;"></div>
           <div id="batchPreviewGrid" class="frame-grid"></div>
@@ -565,13 +637,19 @@
 
     <!-- STEP 6: 2D RIGGING -->
     <section id="tab-step6" class="tab-panel">
-      <div class="card rig-prompt-card" style="margin-bottom: 14px;">
-        <div class="card-header-row" style="margin-bottom: 8px;">
-          <h2>0. 一键生成 Google 拆件平铺图提示词（解决挥手粘连躯干 · 方案一）</h2>
-          <div class="btn-row" style="margin:0;">
-            <a id="btnRigDownloadRef" class="btn btn-sm btn-outline disabled" download="character_ref.png">下载当前参考图（传给 Google）</a>
-            <button id="btnRigSwitchConnected" class="btn btn-sm btn-outline">已拿到拆件图 → 切到平铺切片</button>
-          </div>
+      <details id="rigPromptCard" class="card disclosure-card rig-guide-card">
+        <summary class="disclosure-summary">
+          <span class="disclosure-icon" aria-hidden="true">✦</span>
+          <span class="disclosure-copy">
+            <strong>还没有拆件图？先生成 Google 拆件提示词</strong>
+            <small>可选步骤 · 上传当前立绘，让 Flow / Gemini 输出分离好的部件平铺图</small>
+          </span>
+          <span class="disclosure-chevron" aria-hidden="true">⌄</span>
+        </summary>
+        <div class="disclosure-body">
+        <div class="rig-prompt-topline">
+          <span class="hint" style="margin:0;">方案一：先拆件，再切片拼装。挥手、持武器不再粘连躯干。</span>
+          <a id="btnRigDownloadRef" class="btn btn-sm btn-outline disabled" download="character_ref.png">下载当前参考图（传给 Google）</a>
         </div>
         <div class="rig-prompt-controls">
           <select id="rigPromptPreset" class="mini-select">
@@ -607,134 +685,199 @@
         </div>
         <textarea id="rigPromptOutput" rows="3" style="margin-top:8px;" placeholder="点击「一键生成并复制给 Google」自动生成拆件提示词…"></textarea>
         <p class="hint" style="margin:6px 0 0;">
-          用法：打开 Google Flow / Gemini 上传右侧参考图 + 粘贴上方提示词 → 保存生成图 → 点右上角「已拿到拆件图 → 切到平铺切片」上传，切片后点「自动拼装站姿」即可自由挥臂。
+          用法：打开 Google Flow / Gemini 上传当前参考图 + 粘贴上方提示词 → 保存生成图 → 在下方「准备骨骼素材」上传并切片 → 点「自动拼装站姿」即可自由挥臂。
         </p>
-      </div>
+        </div>
+      </details>
 
-      <div class="grid-workbench">
-        <div class="card">
-          <div class="card-header-row">
-            <h2>2D 骨骼拼装 &amp; 软蒙皮网格画布</h2>
-            <div class="btn-row" style="align-items:center; margin:0; flex-wrap:wrap;">
-              <label class="checkbox-inline" style="margin:0;">
+      <section id="rigImportCard" class="card rig-import-card">
+        <div class="rig-import-head">
+          <div class="section-heading">
+            <span class="section-step">1</span>
+            <div>
+              <h2>准备骨骼素材</h2>
+              <p>从拆件平铺图或当前立绘生成绑定底稿；已有绑定会保留，可在下方继续编辑。</p>
+            </div>
+          </div>
+          <div class="rig-import-status-row">
+            <span id="rigImportStatus" class="status-pill">等待素材</span>
+            <button id="btnRigSwitchConnected" class="btn btn-sm btn-outline" type="button">已拿到拆件图？直接上传</button>
+          </div>
+        </div>
+
+        <div class="rig-source-grid">
+          <div class="rig-source-box">
+            <div class="source-label">
+              <span class="source-badge">A</span>
+              <div><strong>上传拆件平铺图</strong><small>PNG / JPG；换装纸片推荐连通域切片</small></div>
+            </div>
+            <input type="file" id="rigSheetInput" accept="image/*" />
+            <span class="source-note">适合已用 Google / Gemini 拆好的多部件平铺图</span>
+          </div>
+          <div class="rig-source-or">或</div>
+          <div class="rig-source-box">
+            <div class="source-label">
+              <span class="source-badge">B</span>
+              <div><strong>直接使用当前立绘</strong><small>不预先拆碎，生成软蒙皮网格与骨骼</small></div>
+            </div>
+            <button id="btnUseExistingRigImg" class="btn btn-outline" type="button">用当前立绘生成</button>
+            <span class="source-note">最快跑通：适合站姿清楚、没有大范围遮挡的角色</span>
+          </div>
+        </div>
+
+        <div class="rig-import-foot">
+          <details id="rigAdvancedOptions" class="advanced-disclosure">
+            <summary>
+              <span>切片策略与高级参数</span>
+              <span id="rigStrategySummary" class="advanced-summary-state">单图软蒙皮 · 朝右</span>
+            </summary>
+            <div class="advanced-fields">
+              <div class="advanced-field">
+                <label for="rigSliceMode">抠图方式</label>
+                <select id="rigSliceMode">
+                  <option value="hybrid" selected>AI + 纯色切片</option>
+                  <option value="chroma">纯色键切片</option>
+                </select>
+              </div>
+              <div class="advanced-field advanced-field-wide">
+                <label for="rigSplitStrategy">切片策略</label>
+                <select id="rigSplitStrategy">
+                  <option value="skinned_mesh" selected>单图软蒙皮网格</option>
+                  <option value="auto">自动（整图 / 平铺连通域）</option>
+                  <option value="connected">仅平铺图连通域切片</option>
+                  <option value="whole_body">强制整图分件</option>
+                </select>
+              </div>
+              <div class="advanced-field">
+                <label for="rigFacing">角色朝向</label>
+                <select id="rigFacing">
+                  <option value="side_right" selected>朝右</option>
+                  <option value="side_left">朝左</option>
+                  <option value="front">正面</option>
+                  <option value="back">背面</option>
+                </select>
+              </div>
+              <div class="advanced-field">
+                <label for="rigNeckRatio">颈线 %</label>
+                <input type="number" id="rigNeckRatio" value="40" min="22" max="55" />
+              </div>
+              <div class="advanced-field">
+                <label for="rigHipRatio">胯线 %</label>
+                <input type="number" id="rigHipRatio" value="69" min="56" max="84" />
+              </div>
+              <div class="advanced-field">
+                <label for="rigMeshDensity">网格密度</label>
+                <input type="number" id="rigMeshDensity" value="18" min="8" max="36" />
+              </div>
+            </div>
+          </details>
+          <button id="btnSliceRigSheet" class="btn btn-primary btn-lg" type="button">生成 / 切片骨骼</button>
+        </div>
+      </section>
+
+      <div class="grid-workbench rig-workbench">
+        <div class="card rig-canvas-card">
+          <div class="card-header-row rig-canvas-head">
+            <div class="section-heading">
+              <span class="section-step">2</span>
+              <div>
+                <h2>拼装与试玩</h2>
+                <p>在画布上选中部件、骨骼或挂点后直接拖动；右侧可改名称与父子层级。</p>
+              </div>
+            </div>
+            <div class="rig-canvas-options">
+              <label class="rig-toggle">
                 <input type="checkbox" id="rigShowBones" checked />
                 显示骨骼
               </label>
-              <label id="rigExplodeWrap" class="checkbox-inline" style="margin:0;">
+              <label id="rigExplodeWrap" class="rig-toggle">
                 <input type="checkbox" id="rigExplodePreview" />
                 拆开预览
               </label>
-              <label id="rigMeshOverlayWrap" class="checkbox-inline" style="margin:0;">
+              <label id="rigMeshOverlayWrap" class="rig-toggle">
                 <input type="checkbox" id="rigShowMesh" checked />
                 显示网格
               </label>
-              <label id="rigWeightOverlayWrap" class="checkbox-inline" style="margin:0;">
+              <label id="rigWeightOverlayWrap" class="rig-toggle">
                 <input type="checkbox" id="rigShowWeights" />
                 权重热力图
               </label>
-              <button id="btnRigResetView" class="btn btn-sm btn-ghost">重置视角</button>
+              <button id="btnRigResetView" class="btn btn-sm btn-ghost" type="button">重置视角</button>
             </div>
           </div>
 
           <div class="rig-view-bar">
             <div class="rig-view-tabs">
-              <button type="button" class="btn btn-sm rig-view-tab" data-rig-view="front"><span id="rigViewDot_front" class="rig-view-dot"></span>FRONT 正面</button>
-              <button type="button" class="btn btn-sm rig-view-tab active" data-rig-view="side"><span id="rigViewDot_side" class="rig-view-dot"></span>SIDE 侧面</button>
-              <button type="button" class="btn btn-sm rig-view-tab" data-rig-view="back"><span id="rigViewDot_back" class="rig-view-dot"></span>BACK 背面</button>
+              <button type="button" class="btn btn-sm rig-view-tab" data-rig-view="front"><span id="rigViewDot_front" class="rig-view-dot"></span>正面</button>
+              <button type="button" class="btn btn-sm rig-view-tab active" data-rig-view="side"><span id="rigViewDot_side" class="rig-view-dot"></span>侧面</button>
+              <button type="button" class="btn btn-sm rig-view-tab" data-rig-view="back"><span id="rigViewDot_back" class="rig-view-dot"></span>背面</button>
             </div>
-            <div class="btn-row" style="margin:0; gap:6px; align-items:center;">
+            <div class="rig-view-tools">
               <input type="file" id="rigTurnaroundInput" accept="image/*" class="hidden" />
-              <button type="button" id="btnRigSliceTurnaround" class="btn btn-sm btn-outline" title="上传横向三视图 (FRONT | SIDE | BACK) 自动切分并绑定三朝向">三视图一键切入</button>
-              <label class="checkbox-inline" style="margin:0;"><input type="checkbox" id="rigFlipPreview" />镜像预览</label>
-              <label class="checkbox-inline" style="margin:0;"><input type="checkbox" id="rigShowGhost" checked />叠影对齐</label>
+              <button type="button" id="btnRigSliceTurnaround" class="btn btn-sm btn-outline" title="上传横向三视图 (正 / 侧 / 背) 自动切分并绑定三朝向">三视图切入</button>
+              <label class="checkbox-inline"><input type="checkbox" id="rigFlipPreview" />镜像预览</label>
+              <label class="checkbox-inline"><input type="checkbox" id="rigShowGhost" checked />叠影对齐</label>
               <button type="button" id="btnRigPlaytest" class="btn btn-sm btn-outline">W/A/S/D 试玩</button>
             </div>
           </div>
 
-          <div class="preview-stage-wrap">
+          <div class="preview-stage-wrap rig-stage-wrap">
             <canvas id="rigCanvas" width="640" height="520"></canvas>
           </div>
 
-          <div class="rig-anim-bar">
-            <select id="rigAnimMode" class="mini-select">
-              <option value="pose" selected>姿态编辑</option>
-              <option value="idle">试播：待机 (Idle)</option>
-              <option value="walk">试播：行走 (Walk)</option>
-              <option value="attack">试播：近战挥砍 (Melee)</option>
-              <option value="attack_ranged">试播：远程射击 (Ranged)</option>
-            </select>
-            <button id="btnRigAnimToggle" class="btn btn-sm btn-outline">暂停</button>
-            <label class="rig-mini-ctrl">
-              速度
-              <input type="range" id="rigAnimSpeed" min="0.3" max="2.0" step="0.1" value="1.0" style="width:72px;" />
-            </label>
-            <label class="rig-mini-ctrl">
-              测试旋转
-              <input type="range" id="rigRotSlider" min="-180" max="180" step="1" value="0" style="width:88px;" />
-              <span id="rigRotVal" style="min-width:34px; text-align:right;">0°</span>
-            </label>
-            <button id="btnRigBakeRot" class="btn btn-sm btn-outline" title="将当前测试旋转写入该部件的静止基准角（用于摆正歪斜的腿/臂）">设为基准角</button>
-            <button id="btnRigResetPose" class="btn btn-sm btn-ghost">归零姿态</button>
-            <label class="rig-mini-ctrl">
-              缩放
-              <input type="range" id="rigZoomSlider" min="0.5" max="2.5" step="0.05" value="1.0" style="width:68px;" />
-            </label>
-          </div>
-          <p class="hint" style="margin:6px 0 10px;">
-            左键点选并拖拽部件 / 骨骼 / 青色挂点；<b>Shift+拖拽</b>调红点 Pivot（不漂移）或仅移蒙皮关节；滚轮缩放画布。
-          </p>
-
-          <div class="toolbar-row" style="flex-wrap:wrap; gap:8px; margin-bottom:8px;">
-            <input type="file" id="rigSheetInput" accept="image/*" style="width:auto; flex:1; min-width:180px;" />
-            <button id="btnUseExistingRigImg" class="btn btn-outline">用当前立绘生成</button>
-            <button id="btnSliceRigSheet" class="btn btn-primary">生成 / 切片骨骼</button>
-          </div>
-          <div class="toolbar-row" style="flex-wrap:wrap; gap:8px;">
-            <select id="rigSliceMode" class="mini-select">
-              <option value="hybrid" selected>AI+纯色切片（去绿边推荐）</option>
-              <option value="chroma">纯色键切片</option>
-            </select>
-            <select id="rigSplitStrategy" class="mini-select">
-              <option value="skinned_mesh" selected>单图软蒙皮网格（Polygon2D · 不切碎推荐）</option>
-              <option value="auto">自动（整图分件 / 平铺图连通域切片）</option>
-              <option value="connected">仅平铺图连通域切片（换装纸片推荐）</option>
-              <option value="whole_body">强制整图分件</option>
-            </select>
-            <select id="rigFacing" class="mini-select">
-              <option value="side_right" selected>朝右 (Side Right)</option>
-              <option value="side_left">朝左 (Side Left)</option>
-              <option value="front">正面 (Front)</option>
-              <option value="back">背面 (Back / Up)</option>
-            </select>
-            <label class="rig-mini-ctrl">
-              颈线%
-              <input type="number" id="rigNeckRatio" value="40" min="22" max="55" style="width:54px;" />
-            </label>
-            <label class="rig-mini-ctrl">
-              胯线%
-              <input type="number" id="rigHipRatio" value="69" min="56" max="84" style="width:54px;" />
-            </label>
-            <label class="rig-mini-ctrl">
-              网格密度
-              <input type="number" id="rigMeshDensity" value="18" min="8" max="36" style="width:54px;" />
-            </label>
+          <div class="rig-anim-stack">
+            <div class="rig-anim-row">
+              <span class="rig-anim-label">动画试播</span>
+              <select id="rigAnimMode" class="mini-select">
+                <option value="pose" selected>姿态编辑</option>
+                <option value="idle">待机 (Idle)</option>
+                <option value="walk">行走 (Walk)</option>
+                <option value="attack">近战挥砍 (Melee)</option>
+                <option value="attack_ranged">远程射击 (Ranged)</option>
+              </select>
+              <button id="btnRigAnimToggle" class="btn btn-sm btn-outline" type="button">暂停</button>
+              <label class="rig-mini-ctrl">
+                速度
+                <input type="range" id="rigAnimSpeed" min="0.3" max="2.0" step="0.1" value="1.0" />
+              </label>
+            </div>
+            <div class="rig-anim-row">
+              <span class="rig-anim-label">手动微调</span>
+              <label class="rig-mini-ctrl">
+                测试旋转
+                <input type="range" id="rigRotSlider" min="-180" max="180" step="1" value="0" />
+                <span id="rigRotVal">0°</span>
+              </label>
+              <button id="btnRigBakeRot" class="btn btn-sm btn-outline" type="button" title="将当前测试旋转写入该部件的静止基准角（用于摆正歪斜的腿/臂）">设为基准角</button>
+              <button id="btnRigResetPose" class="btn btn-sm btn-ghost" type="button">归零姿态</button>
+              <label class="rig-mini-ctrl">
+                缩放
+                <input type="range" id="rigZoomSlider" min="0.5" max="2.5" step="0.05" value="1.0" />
+              </label>
+            </div>
           </div>
 
-          <!-- Inline Part Mask Editor -->
+          <div class="rig-shortcuts" aria-label="画布操作提示">
+            <span class="rig-shortcut"><kbd>点击</kbd> 选择部件 / 骨骼 / 挂点</span>
+            <span class="rig-shortcut"><kbd>拖动</kbd> 移动选中对象</span>
+            <span class="rig-shortcut"><kbd>Shift + 拖动</kbd> 调整红点 Pivot 或蒙皮关节</span>
+            <span class="rig-shortcut"><kbd>滚轮</kbd> 缩放画布</span>
+          </div>
+
           <div id="rigPartMaskCard" class="rig-mask-card hidden">
             <div class="card-header-row" style="margin-bottom:8px;">
               <h3 id="rigPartMaskTitle" style="margin:0; font-size:14px;">部件遮罩精修</h3>
-              <button id="btnRigMaskClose" class="btn btn-sm btn-ghost">收起</button>
+              <button id="btnRigMaskClose" class="btn btn-sm btn-ghost" type="button">收起</button>
             </div>
             <div class="toolbar-row" style="margin-bottom:8px;">
-              <button id="btnRigMaskErase" class="btn btn-sm btn-primary">擦除多余边缘</button>
-              <button id="btnRigMaskRestore" class="btn btn-sm btn-outline">恢复原图像素</button>
+              <button id="btnRigMaskErase" class="btn btn-sm btn-primary" type="button">擦除多余边缘</button>
+              <button id="btnRigMaskRestore" class="btn btn-sm btn-outline" type="button">恢复原图像素</button>
               <label class="rig-mini-ctrl">
                 笔刷大小
-                <input type="range" id="rigMaskBrushSize" min="3" max="48" value="14" style="width:90px;" />
+                <input type="range" id="rigMaskBrushSize" min="3" max="48" value="14" />
               </label>
-              <button id="btnRigMaskUndo" class="btn btn-sm btn-ghost">撤销</button>
-              <button id="btnRigMaskSave" class="btn btn-sm btn-primary">保存部件遮罩</button>
+              <button id="btnRigMaskUndo" class="btn btn-sm btn-ghost" type="button">撤销</button>
+              <button id="btnRigMaskSave" class="btn btn-sm btn-primary" type="button">保存部件遮罩</button>
             </div>
             <div class="mask-canvas-wrap" style="max-height:320px; margin-top:0;">
               <canvas id="rigPartMaskCanvas"></canvas>
@@ -742,93 +885,145 @@
           </div>
         </div>
 
-        <div class="card">
-          <div class="card-header-row">
-            <h2>骨骼层级 · Pivot · 权重 · 导出</h2>
+        <div class="card rig-inspector-card">
+          <div class="rig-inspector-head">
+            <div>
+              <div class="inspector-kicker">绑定控制台</div>
+              <h2>层级 · 权重 · 方案 · 导出</h2>
+            </div>
             <span id="rigStatsBadge" class="rig-mode-badge">未生成</span>
           </div>
 
-          <div id="rigModeBar" class="btn-row" style="margin-bottom:8px;">
-            <button id="rigModeSwitchMesh" class="btn btn-sm btn-outline">软蒙皮网格模式</button>
-            <button id="rigModeSwitchParts" class="btn btn-sm btn-outline">刚体拆件模式</button>
+          <div class="inspector-jump" aria-label="绑定控制台快捷跳转">
+            <button type="button" data-jump="#rigModeSection">绑定方式</button>
+            <button type="button" data-jump="#rigPartsPanel">部件与层级</button>
+            <button type="button" data-jump="#rigBuildsPanel">换装包</button>
+            <button type="button" data-jump="#rigExportPanel">导出</button>
           </div>
 
-          <div id="rigPresetBar" class="rig-preset-bar">
-            <select id="rigPresetSelect" class="mini-select" style="flex:1; min-width:130px;"></select>
-            <button id="btnRigLoadPreset" class="btn btn-sm btn-primary">加载方案</button>
-            <button id="btnRigSavePreset" class="btn btn-sm btn-outline">另存新方案</button>
-            <button id="btnRigOverwritePreset" class="btn btn-sm btn-outline">覆盖更新</button>
-            <button id="btnRigDeletePreset" class="btn btn-sm btn-ghost">删除</button>
-          </div>
-
-          <div id="rigBuildsSection" class="rig-builds-card">
-            <div class="rig-build-row">
-              <span style="font-size:12px; color:#fbbf24; font-weight:700; white-space:nowrap;">换装皮肤包 (Builds)</span>
-              <select id="rigBuildSelect" class="mini-select" style="flex:1; min-width:130px;"></select>
-              <button type="button" id="btnRigNewBuild" class="btn btn-sm btn-outline">+ 新建皮肤包</button>
-              <button type="button" id="btnRigDelBuild" class="btn btn-sm btn-ghost">删除</button>
+          <section id="rigModeSection" class="inspector-section">
+            <div class="inspector-section-title">
+              <h3>绑定方式与方案</h3>
+              <span>可随时保存 / 加载，不会自动删除素材</span>
             </div>
-            <div id="rigBuildOverrideBar" class="rig-build-row" style="margin-top:6px;">
-              <select id="rigBuildSymbol" class="mini-select" style="min-width:118px;">
-                <option value="swap_body">身体/护甲 (swap_body)</option>
-                <option value="swap_hat">帽子/头饰 (swap_hat)</option>
-                <option value="swap_back">背饰/披风 (swap_back)</option>
-                <option value="swap_weapon">手持武器 (swap_weapon)</option>
+            <div id="rigModeBar" class="rig-mode-bar">
+              <button id="rigModeSwitchMesh" class="btn btn-sm btn-outline" type="button">软蒙皮网格模式</button>
+              <button id="rigModeSwitchParts" class="btn btn-sm btn-outline" type="button">刚体拆件模式</button>
+            </div>
+
+            <div id="rigPresetBar" class="rig-preset-bar">
+              <select id="rigPresetSelect" class="mini-select" title="选择已有绑定方案"></select>
+              <select id="rigPresetLoadMode" class="mini-select" title="加载方案时使用的绑定模式">
+                <option value="">按方案原模式</option>
+                <option value="parts">加载为：刚体拆件</option>
+                <option value="skinned_mesh">加载为：软蒙皮</option>
               </select>
-              <input type="file" id="rigBuildOverrideFile" accept="image/*" style="flex:1; min-width:130px; font-size:11px;" />
-              <button type="button" id="btnRigUploadOverride" class="btn btn-sm btn-primary">上传替换贴图</button>
-              <button type="button" id="btnRigRemoveOverride" class="btn btn-sm btn-ghost">移除</button>
+              <button id="btnRigLoadPreset" class="btn btn-sm btn-primary" type="button">加载方案</button>
+              <button id="btnRigOverwritePreset" class="btn btn-sm btn-outline" type="button">覆盖更新</button>
+              <button id="btnRigDeletePreset" class="btn btn-sm btn-ghost" type="button">删除</button>
             </div>
-            <div id="rigBuildTransformRow" class="rig-build-row" style="margin-top:6px;">
-              <label class="rig-mini-ctrl">X<input type="number" id="rigOvX" step="1" value="0" style="width:52px;" /></label>
-              <label class="rig-mini-ctrl">Y<input type="number" id="rigOvY" step="1" value="0" style="width:52px;" /></label>
-              <label class="rig-mini-ctrl">缩放<input type="number" id="rigOvScale" step="0.05" min="0.1" max="3" value="1.0" style="width:54px;" /></label>
-              <label class="rig-mini-ctrl">角度°<input type="number" id="rigOvRot" step="1" min="-180" max="180" value="0" style="width:52px;" /></label>
-              <button type="button" id="btnRigSaveOverrideTf" class="btn btn-sm btn-outline">保存对齐</button>
-              <span id="rigOvStatus" class="rig-ov-status">默认基础外观</span>
+            <div id="rigPresetCreateBar" class="rig-preset-bar">
+              <input id="rigNewPresetName" type="text" placeholder="新方案名称（可留空自动命名）" />
+              <select id="rigNewPresetFacing" class="mini-select" title="新方案默认视角">
+                <option value="front">正面 (Front)</option>
+                <option value="side_right" selected>朝右 (Side)</option>
+                <option value="side_left">朝左 (Left)</option>
+                <option value="back">背面 (Back)</option>
+              </select>
+              <select id="rigNewPresetMode" class="mini-select" title="新方案默认绑定模式">
+                <option value="parts" selected>刚体拆件</option>
+                <option value="skinned_mesh">软蒙皮</option>
+              </select>
+              <button id="btnRigCreateEmptyPreset" class="btn btn-sm btn-outline" type="button">新建空方案</button>
+              <button id="btnRigSavePreset" class="btn btn-sm btn-outline" type="button">另存当前</button>
             </div>
-          </div>
+          </section>
 
-          <div id="rigQuickActions" class="btn-row" style="margin-bottom:8px; flex-wrap:wrap;"></div>
-
-          <div id="rigPartsList" class="rig-parts-list">
-            <p class="hint">请先在左侧上传拆件平铺图或直接点击「用当前立绘生成」，推荐使用「单图软蒙皮网格」或「平铺图连通域切片」。</p>
-          </div>
-
-          <div class="divider"></div>
-          <div class="grid-2-compact">
-            <div class="form-row">
-              <label>Godot Rig 资源路径</label>
-              <input type="text" id="rigGodotResDir" value="res://assets/rigs" />
+          <section id="rigPartsPanel" class="inspector-section">
+            <div class="inspector-section-title">
+              <h3>部件与层级</h3>
+              <span id="rigPartsSummary">选中一行后可在画布中拖动</span>
             </div>
-            <div class="form-row" style="display:flex; flex-direction:column; justify-content:flex-end; gap:6px;">
-              <label class="checkbox-inline" style="margin:0;">
-                <input type="checkbox" id="rigIncludeAnims" checked />
-                附带 idle / walk / melee / ranged 动画
-              </label>
-              <label class="checkbox-inline" style="margin:0;">
-                <input type="checkbox" id="rigExportMultiview" />
-                导出三朝向可换装包 (PaperDoll + Builds)
-              </label>
-              <label class="checkbox-inline" style="margin:0;">
-                <input type="checkbox" id="rigDirectGodot" />
-                直写本地 Godot 工程
-              </label>
+            <div id="rigQuickActions" class="rig-quick-actions"></div>
+            <div id="rigPartsList" class="rig-parts-list">
+              <p class="hint">请先在上方「准备骨骼素材」上传拆件平铺图，或点击「用当前立绘生成」。</p>
             </div>
-          </div>
+          </section>
 
-          <div class="btn-row">
-            <button id="btnSaveRig" class="btn btn-outline">保存骨骼配置</button>
-            <button id="btnExportRig" class="btn btn-primary">导出 Godot 4 (.tscn)</button>
-          </div>
-          <div id="rigExportResult" class="meta-bar"></div>
+          <details id="rigBuildsPanel" class="inspector-disclosure">
+            <summary>
+              <span>换装皮肤包 <small>Builds · 可选</small></span>
+              <span class="disclosure-chevron" aria-hidden="true">⌄</span>
+            </summary>
+            <div id="rigBuildsSection" class="rig-builds-card">
+              <div class="rig-build-row">
+                <span class="rig-build-label">皮肤包</span>
+                <select id="rigBuildSelect" class="mini-select"></select>
+                <button type="button" id="btnRigNewBuild" class="btn btn-sm btn-outline">+ 新建皮肤包</button>
+                <button type="button" id="btnRigDelBuild" class="btn btn-sm btn-ghost">删除</button>
+              </div>
+              <div id="rigBuildOverrideBar" class="rig-build-row">
+                <select id="rigBuildSymbol" class="mini-select">
+                  <option value="swap_body">身体/护甲 (swap_body)</option>
+                  <option value="swap_hat">帽子/头饰 (swap_hat)</option>
+                  <option value="swap_back">背饰/酒桶/披风 (swap_back)</option>
+                  <option value="swap_weapon">主手武器 (swap_weapon)</option>
+                  <option value="swap_offhand">副手/酒杯/盾牌 (swap_offhand)</option>
+                  <option value="swap_face">五官/表情 (swap_face)</option>
+                </select>
+                <input type="file" id="rigBuildOverrideFile" accept="image/*" />
+                <button type="button" id="btnRigUploadOverride" class="btn btn-sm btn-primary">上传替换贴图</button>
+                <button type="button" id="btnRigRemoveOverride" class="btn btn-sm btn-ghost">移除</button>
+              </div>
+              <div id="rigBuildTransformRow" class="rig-build-row">
+                <label class="rig-mini-ctrl">X<input type="number" id="rigOvX" step="1" value="0" /></label>
+                <label class="rig-mini-ctrl">Y<input type="number" id="rigOvY" step="1" value="0" /></label>
+                <label class="rig-mini-ctrl">缩放<input type="number" id="rigOvScale" step="0.05" min="0.1" max="3" value="1.0" /></label>
+                <label class="rig-mini-ctrl">角度°<input type="number" id="rigOvRot" step="1" min="-180" max="180" value="0" /></label>
+                <button type="button" id="btnRigSaveOverrideTf" class="btn btn-sm btn-outline">保存对齐</button>
+                <span id="rigOvStatus" class="rig-ov-status">默认基础外观</span>
+              </div>
+            </div>
+          </details>
+
+          <section id="rigExportPanel" class="inspector-section rig-export-section">
+            <div class="inspector-section-title">
+              <h3>保存与导出 Godot 4</h3>
+              <span>输出 .tscn 场景与绑定资源</span>
+            </div>
+            <div class="rig-export-fields">
+              <div class="form-row">
+                <label for="rigGodotResDir">Godot Rig 资源路径</label>
+                <input type="text" id="rigGodotResDir" value="res://assets/rigs" />
+              </div>
+              <div class="rig-export-checks">
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="rigIncludeAnims" checked />
+                  附带 idle / walk / melee / ranged 动画
+                </label>
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="rigExportMultiview" />
+                  导出三朝向可换装包 (PaperDoll + Builds)
+                </label>
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="rigDirectGodot" />
+                  直写本地 Godot 工程
+                </label>
+              </div>
+            </div>
+            <div class="btn-row rig-export-actions">
+              <button id="btnSaveRig" class="btn btn-outline" type="button">保存骨骼配置</button>
+              <button id="btnExportRig" class="btn btn-primary" type="button">导出 Godot 4 (.tscn)</button>
+            </div>
+            <div id="rigExportResult" class="meta-bar"></div>
+          </section>
         </div>
       </div>
     </section>
 
     <!-- STEP 7: GAME ASSET SCREENING & ONE-CLICK IMPORT -->
     <section id="tab-step7" class="tab-panel">
-      <div class="card" style="margin-bottom: 14px;">
+      <div id="gameConnectCard" class="card" style="margin-bottom: 14px;">
         <div class="ga-connect-row">
           <div style="flex: 1; min-width: 260px;">
             <label style="display:block; font-size:12px; color:var(--muted); margin-bottom:4px;">本地 Godot 4 工程目录（联动 manifest &amp; asset_overrides.json）</label>
@@ -842,7 +1037,7 @@
 
       <div class="ga-layout">
         <!-- Left: Slot list -->
-        <div class="card">
+        <div id="gaSlotPanel" class="card">
           <div class="form-row">
             <label>筛选游戏槽位</label>
             <input type="text" id="gaSearch" placeholder="搜索画风、武器、怪物、UI…" />
@@ -851,7 +1046,7 @@
         </div>
 
         <!-- Center: Big Preview Stage + Import Controls -->
-        <div class="card">
+        <div id="gaStagePanel" class="card">
           <div class="card-header-row">
             <div>
               <h2 id="gaSlotTitle">请选择左侧游戏槽位</h2>
@@ -911,7 +1106,7 @@
         </div>
 
         <!-- Right: Candidate cards -->
-        <div class="card">
+        <div id="gaCandidatePanel" class="card">
           <div class="card-header-row">
             <h2>候选版本对比</h2>
             <span id="gaCandCount" class="hint" style="margin:0;">0 个候选</span>
@@ -920,7 +1115,26 @@
         </div>
       </div>
     </section>
-  </main>
+      </main>
+    </div>
+  </div>
+
+  <!-- FEATURE SEARCH PALETTE -->
+  <div id="featurePalette" class="palette-overlay hidden">
+    <div class="palette-backdrop" data-close-palette></div>
+    <section class="palette-panel" role="dialog" aria-modal="true" aria-labelledby="paletteTitle">
+      <div class="palette-input-row">
+        <span class="palette-search-icon" aria-hidden="true">⌕</span>
+        <input id="featureSearchInput" type="text" placeholder="搜索功能，例如：骨骼、遮罩、MultiMesh、换装…" autocomplete="off" spellcheck="false" />
+        <kbd>ESC</kbd>
+      </div>
+      <div class="palette-meta">
+        <span id="paletteTitle">快速定位功能</span>
+        <span>↑↓ 选择 · Enter 打开</span>
+      </div>
+      <div id="featureResults" class="palette-results" role="listbox"></div>
+    </section>
+  </div>
 
   <!-- SETTINGS MODAL -->
   <div id="settingsModal" class="modal hidden">

@@ -4,6 +4,8 @@
     projects: [],
     currentProject: null,
     currentAction: "idle",
+    activeTab: "step1",
+    featurePalette: { open: false, matches: [], selected: 0, previousFocus: null },
     frameImages: new Map(), // key: "projectId:action:idx" -> HTMLImageElement
     playing: true,
     playFrameCursor: 0,
@@ -88,6 +90,10 @@
 
   const $ = (id) => document.getElementById(id);
 
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+  }
+
   function toast(msg, isErr = false) {
     const el = $("toast");
     el.textContent = msg;
@@ -112,14 +118,305 @@
     return `/api/projects/${encodeURIComponent(projectId)}/files/${relPath}?t=${Date.now()}`;
   }
 
+  const TAB_META = {
+    step1: {
+      stepLabel: "01 / 04 · 序列帧主流程",
+      short: "立绘与提示词",
+      title: "立绘准备与提示词",
+      desc: "先生成或上传角色立绘，完成留白预处理，再复制提示词到 Google Flow 生成动作视频。",
+      nextLabel: "下一步：导入视频并抠图 →",
+      next: { tab: "step2" },
+    },
+    step2: {
+      stepLabel: "02 / 04 · 序列帧主流程",
+      short: "视频抠图拆帧",
+      title: "导入视频并拆帧抠图",
+      desc: "上传 Flow / Veo 视频，选择抠图模式与抽帧方式；处理完成后，预览帧会自动同步到下一步。",
+      nextLabel: "下一步：选帧与精修 →",
+      next: { tab: "step3" },
+    },
+    step3: {
+      stepLabel: "03 / 04 · 序列帧主流程",
+      short: "选帧与试玩",
+      title: "筛选序列帧、精修遮罩与试玩",
+      desc: "留下最干净的循环帧；点帧卡片上的「修遮罩」擦边，在右侧直接看动画并测试待机、移动、跳跃、攻击。",
+      nextLabel: "下一步：导出动作素材 →",
+      next: { tab: "step4" },
+    },
+    step4: {
+      stepLabel: "04 / 04 · 序列帧主流程",
+      short: "动作导出",
+      title: "导出动作资产包",
+      desc: "导出 PNG 序列帧、精灵图集、Godot SpriteFrames 和 MultiMesh 元数据，或继续用骨骼绑定驱动动作。",
+      nextLabel: "可选：继续 2D 骨骼绑定 →",
+      next: { tab: "step6" },
+    },
+    step5: {
+      stepLabel: "素材工具 · 独立功能",
+      short: "图标批处理",
+      title: "立牌与图标批量处理",
+      desc: "批量导入静态图片，统一去背、规格、描边与内边距；不需要先制作序列帧。",
+      nextLabel: "返回序列帧主流程 →",
+      next: { tab: "step1" },
+    },
+    step6: {
+      stepLabel: "骨骼与发布 · 独立工作流",
+      short: "2D 骨骼绑定",
+      title: "2D 拆件骨骼绑定",
+      desc: "按 1 准备素材 → 2 拼装与试玩 → 3 调整部件层级、权重与方案 → 导出 Godot 4 场景。",
+      nextLabel: "跳到保存与导出设置 ↓",
+      next: { scroll: "#rigExportPanel" },
+    },
+    step7: {
+      stepLabel: "骨骼与发布 · 游戏接入",
+      short: "游戏槽位导入",
+      title: "筛选游戏槽位并一键替换",
+      desc: "连接本地 Godot 4 工程，按分类筛选槽位，对比候选版本后把工作台资产直接导入并启用。",
+      nextLabel: "返回动作导出 →",
+      next: { tab: "step4" },
+    },
+  };
+
+  const FEATURES = [
+    { label: "立绘预处理（绿幕留白）", desc: "上传立绘、去背并生成 1024×1024 防出画参考图", tab: "step1", target: "#preprocessCard", keywords: "上传 原图 预处理 绿幕 留白 画布 去背" },
+    { label: "Banana 3 角色立绘出图", desc: "生成基准立绘、动作关键帧或拆件平铺图提示词", tab: "step1", target: "#charPromptCard", keywords: "Banana Flow 提示词 生图 立绘 出图 Gemini" },
+    { label: "Google Flow 动作提示词", desc: "按动作、循环模式和幕布颜色生成英文视频提示词", tab: "step1", target: "#flowPromptCard", keywords: "Flow Veo 动作 待机 行走 攻击 提示词" },
+    { label: "API 出图 / 视频生成", desc: "进入预留的 Gemini 图像与 Veo 视频调用区", tab: "step1", target: "#flowPromptCard", keywords: "API Gemini Veo 自动生成 视频" },
+    { label: "导入视频并抠图拆帧", desc: "上传 MP4、选择 AI / 绿幕模式、抽帧与时间段裁剪", tab: "step2", target: "#videoImportCard", keywords: "视频 导入 拆帧 抠图 绿幕 特效 ai_only vfx" },
+    { label: "用新参数重新抠当前视频", desc: "调整灵敏度、羽化、去绿溢或抽帧方式后重跑", tab: "step2", target: "#btnRematte", fallback: "#videoImportCard", keywords: "重新抠图 参数 灵敏度 羽化 保留视频" },
+    { label: "当前视频与抠图速览", desc: "查看当前导入视频和最近一次拆出的帧", tab: "step2", target: "#videoPreviewCard", keywords: "视频预览 帧 缩略图" },
+    { label: "选帧 / 全选 / 隔帧抽选 / 去重尾帧", desc: "管理当前动作的序列帧，剔除废帧后保存选择", tab: "step3", target: "#frameSelectCard", keywords: "序列帧 筛选 抽帧 删除 尾帧 选择" },
+    { label: "遮罩画笔精修", desc: "在帧卡片点「修遮罩」，擦除或恢复单帧透明遮罩", tab: "step3", target: "#frameSelectCard", keywords: "遮罩 修边 橡皮擦 恢复 画笔 透明" },
+    { label: "键盘试玩与动作绑定", desc: "A/D 移动、Space 跳跃、J 攻击，并绑定待机 / 行走动作", tab: "step3", target: "#previewPlaytestCard", keywords: "试玩 键盘 操作 跳跃 攻击 绑定 FPS 洋葱皮" },
+    { label: "导出单动作 ZIP", desc: "设置导出帧率、四周留白、列数和资源路径", tab: "step4", target: "#exportCard", keywords: "导出 zip tres Godot Unity UE SpriteFrames" },
+    { label: "MultiMesh 全动作合图", desc: "把整角色多个动作合并导出图集与元数据", tab: "step4", target: "#btnExportAllBundle", fallback: "#exportCard", keywords: "MultiMesh 合图 多动作 图集 批量 导出" },
+    { label: "导出结果与引擎接入信息", desc: "查看导出规格、下载链接和引擎接入说明", tab: "step4", target: "#exportResultCard", keywords: "导出 结果 下载 接入 路径" },
+    { label: "批量立牌 / 图标去背", desc: "多图批量去背、描边、尺寸归一与 ZIP 打包", tab: "step5", target: "#batchCard", keywords: "图标 立牌 批量 去背 描边 128 256 512" },
+    { label: "生成拆件平铺图提示词", desc: "让 Flow / Gemini 把角色拆成可绑定的部件平铺图", tab: "step6", target: "#rigPromptCard", keywords: "拆件 平铺图 提示词 方案一 Google 换装" },
+    { label: "上传拆件图 / 用当前立绘生成", desc: "准备骨骼素材：平铺切片或单图软蒙皮网格", tab: "step6", target: "#rigImportCard", keywords: "骨骼 生成 上传 导入 立绘 切片 网格 三视图" },
+    { label: "软蒙皮 / 刚体拆件模式切换", desc: "在软蒙皮网格与换装纸片两种绑定方式间切换", tab: "step6", target: "#rigModeSection", keywords: "骨骼 模式 软蒙皮 刚体 换装 纸片 Polygon2D" },
+    { label: "自动拼装站姿 / 套用层级", desc: "刚体拆件模式下自动摆正部件并套用侧面或正面父子层级", tab: "step6", target: "#btnRigAutoAssemble", fallback: "#rigPartsPanel", keywords: "骨骼 自动 拼装 站姿 层级 刚体" },
+    { label: "添加骨骼 / 重算网格权重", desc: "软蒙皮模式下添加或删除骨骼，并用测地线重算权重", tab: "step6", target: "#rigPartsPanel", keywords: "骨骼 添加 删除 权重 蒙皮 测地线 重算" },
+    { label: "部件遮罩精修（骨骼）", desc: "选中部件后点「修遮罩」，擦掉多余边缘并保存", tab: "step6", target: "#rigPartsPanel", keywords: "骨骼 部件 遮罩 擦除 恢复 修边" },
+    { label: "保存 / 加载绑定方案", desc: "管理命名方案、朝向、绑定模式和覆盖更新", tab: "step6", target: "#rigModeSection", keywords: "骨骼 方案 预设 保存 加载 覆盖 删除" },
+    { label: "换装皮肤包 Builds", desc: "为身体、帽子、背饰、武器等上传替换贴图与对齐参数", tab: "step6", target: "#rigBuildsPanel", keywords: "骨骼 换装 皮肤 swap_body swap_hat 贴图 对齐 Builds" },
+    { label: "三视图切入 / W-A-S-D 试玩", desc: "上传正侧背三视图，或进入骨骼动作试玩", tab: "step6", target: "#btnRigPlaytest", fallback: "#rigCanvas", keywords: "骨骼 三视图 试玩 朝向 镜像 叠影" },
+    { label: "导出 Godot 4 骨骼场景", desc: "保存骨骼配置，导出 .tscn、动画、挂点和多朝向包", tab: "step6", target: "#rigExportPanel", keywords: "骨骼 导出 Godot tscn 场景 动画 rig" },
+    { label: "连接本地 Godot 工程", desc: "读取 manifest 与 asset_overrides.json，刷新游戏槽位", tab: "step7", target: "#gameConnectCard", keywords: "游戏 工程 连接 槽位 刷新 Godot manifest" },
+    { label: "筛选游戏槽位", desc: "按分类和关键词查找画风、UI、角色、武器、场景槽位", tab: "step7", target: "#gaSlotPanel", keywords: "游戏 槽位 筛选 搜索 分类 资产" },
+    { label: "直接导入并替换槽位", desc: "上传本地文件或选用工作台资产，设为当前启用版本", tab: "step7", target: "#gaStagePanel", keywords: "游戏 槽位 导入 替换 上传 启用" },
+    { label: "候选版本对比", desc: "并排查看多个候选版本并启用选中版本", tab: "step7", target: "#gaCandidatePanel", keywords: "游戏 槽位 候选 对比 选择 版本" },
+    { label: "API / 引擎设置", desc: "配置 Gemini、Veo、自定义视频服务和本地 Godot 工程路径", action: "open-settings", keywords: "设置 API 引擎 Gemini Veo Key 路径 Godot" },
+    { label: "新建角色项目", desc: "创建一个新的角色工作区", action: "new-project", keywords: "新建 项目 角色 创建" },
+  ];
+
+  function getWorkflowState() {
+    const p = state.currentProject;
+    const actions = Object.values((p && p.actions) || {});
+    const totalFrames = actions.reduce((n, a) => n + ((a.frames || []).length), 0);
+    const selectedFrames = actions.reduce((n, a) => n + ((a.frames || []).filter((f) => f.selected).length), 0);
+    const rig = p && p.rig ? p.rig : null;
+    const rigMode = getActiveRigMode(rig);
+    return {
+      project: p,
+      actions,
+      totalActions: actions.length,
+      totalFrames,
+      selectedFrames,
+      rig,
+      rigMode,
+      partCount: (rig && rig.parts) ? rig.parts.length : 0,
+      boneCount: (rig && rig.skinned_mesh && rig.skinned_mesh.bones) ? rig.skinned_mesh.bones.length : 0,
+      presetCount: (rig && rig.presets) ? rig.presets.length : 0,
+      ga: state.gameAssets,
+    };
+  }
+
+  function renderWorkflowChrome(tabKey = state.activeTab) {
+    const meta = TAB_META[tabKey] || TAB_META.step1;
+    const info = getWorkflowState();
+    const p = info.project;
+    if ($("guideStep")) $("guideStep").textContent = meta.stepLabel;
+    if ($("guideTitle")) $("guideTitle").textContent = meta.title;
+    if ($("guideDesc")) $("guideDesc").textContent = meta.desc;
+    if ($("btnGuideNext")) {
+      $("btnGuideNext").textContent = meta.nextLabel;
+      $("btnGuideNext").classList.toggle("hidden", !meta.nextLabel);
+    }
+
+    const chips = [];
+    const push = (stateName, text) => chips.push(`<span class="guide-chip ${stateName}">${escapeHtml(text)}</span>`);
+    if (tabKey === "step1") {
+      push(p && (p.raw_reference || p.preprocessed_reference) ? "ok" : "warn", p && (p.raw_reference || p.preprocessed_reference) ? "已有角色立绘" : "等待上传立绘");
+      push(p && p.preprocessed_reference ? "ok" : "warn", p && p.preprocessed_reference ? "预处理已完成" : "尚未预处理");
+      push("info", `${info.totalActions} 个动作`);
+    } else if (tabKey === "step2") {
+      push(info.totalFrames > 0 ? "ok" : "warn", info.totalFrames > 0 ? `${info.totalFrames} 帧可用` : "尚无序列帧");
+      push("info", `${info.totalActions} 个动作`);
+      push("info", `当前：${state.currentAction || "idle"}`);
+    } else if (tabKey === "step3") {
+      push(info.selectedFrames > 0 ? "ok" : "warn", info.selectedFrames > 0 ? `${info.selectedFrames} 帧已选` : "尚未选帧");
+      if (info.totalFrames > info.selectedFrames) push("info", `${info.totalFrames - info.selectedFrames} 帧已剔除`);
+      push("info", `当前动作：${state.currentAction || "idle"}`);
+    } else if (tabKey === "step4") {
+      push(info.selectedFrames > 0 ? "ok" : "warn", info.selectedFrames > 0 ? "动作素材可导出" : "先完成选帧");
+      push("info", `${info.selectedFrames} 帧 · ${info.totalActions} 个动作`);
+    } else if (tabKey === "step5") {
+      push("info", "支持 PNG / JPG 多选");
+      push("info", "导出 ZIP 或直写 Godot");
+    } else if (tabKey === "step6") {
+      const hasRig = Boolean(info.partCount || info.boneCount);
+      push(hasRig ? "ok" : "warn", hasRig ? `当前：${info.rigMode === "skinned_mesh" ? `软蒙皮 ${info.boneCount} 骨` : `刚体 ${info.partCount} 件`}` : "尚未生成绑定");
+      push("info", `${info.presetCount} 个绑定方案`);
+      if (info.partCount && info.boneCount) push("info", `拆件 ${info.partCount} 件 · 蒙皮 ${info.boneCount} 骨`);
+    } else if (tabKey === "step7") {
+      push(info.ga.loaded ? "ok" : "warn", info.ga.loaded ? `${info.ga.slots.length} 个槽位已连接` : "尚未连接 Godot 工程");
+      const ovCount = Object.keys(info.ga.overrides || {}).length;
+      if (info.ga.loaded) push("info", `${ovCount} 个已替换槽位`);
+    }
+    if ($("guideStatus")) $("guideStatus").innerHTML = chips.join("");
+
+    const badges = {};
+    if (p) {
+      badges.step1 = p.preprocessed_reference ? ["已就绪", "ok"] : [p.raw_reference ? "待处理" : "待开始", "warn"];
+      badges.step2 = info.totalFrames ? [`${info.totalFrames} 帧`, "ok"] : ["待导入", ""];
+      badges.step3 = info.selectedFrames ? [`${info.selectedFrames} 帧`, "ok"] : ["待选帧", ""];
+      badges.step4 = info.selectedFrames ? ["可导出", "ok"] : ["待选帧", ""];
+      badges.step6 = (info.partCount || info.boneCount)
+        ? [info.rigMode === "skinned_mesh" ? `${info.boneCount} 骨` : `${info.partCount} 件`, "ok"]
+        : ["待生成", ""];
+      badges.step7 = info.ga.loaded ? [`${info.ga.slots.length} 槽位`, "ok"] : ["未连接", ""];
+    }
+    document.querySelectorAll("[data-nav-badge]").forEach((el) => {
+      const entry = badges[el.dataset.navBadge];
+      el.textContent = entry ? entry[0] : "";
+      el.className = `nav-badge ${entry && entry[1] ? entry[1] : ""}`.trim();
+    });
+  }
+
+  function getFeatureMatches(query) {
+    const q = query.trim().toLowerCase();
+    if (!q) return FEATURES.slice();
+    const tokens = q.split(/\s+/).filter(Boolean);
+    return FEATURES.map((feature, index) => {
+      const tabTitle = feature.tab && TAB_META[feature.tab] ? TAB_META[feature.tab].title : "";
+      const hay = `${feature.label} ${feature.desc} ${feature.keywords || ""} ${tabTitle}`.toLowerCase();
+      if (!tokens.every((token) => hay.includes(token))) return null;
+      let score = 0;
+      if (feature.label.toLowerCase().includes(q)) score += 24;
+      if ((feature.keywords || "").toLowerCase().includes(q)) score += 9;
+      return { feature, score: score - index * 0.01 };
+    }).filter(Boolean).sort((a, b) => b.score - a.score).map((item) => item.feature);
+  }
+
+  function renderFeatureResults() {
+    const box = $("featureResults");
+    if (!box) return;
+    const matches = state.featurePalette.matches;
+    if (matches.length === 0) {
+      box.innerHTML = `<div class="palette-empty">没有找到匹配功能。<br />试试「骨骼」「遮罩」「导出」「换装」或「槽位」。</div>`;
+      return;
+    }
+    state.featurePalette.selected = Math.max(0, Math.min(state.featurePalette.selected, matches.length - 1));
+    box.innerHTML = matches.map((feature, index) => {
+      const tag = feature.tab && TAB_META[feature.tab] ? TAB_META[feature.tab].short : "全局";
+      return `<button type="button" class="palette-item ${index === state.featurePalette.selected ? "active" : ""}" data-feature-index="${index}" role="option" aria-selected="${index === state.featurePalette.selected}">
+        <span class="palette-item-index">${String(index + 1).padStart(2, "0")}</span>
+        <span class="palette-item-copy"><strong>${feature.label}</strong><small>${feature.desc}</small></span>
+        <span class="palette-item-tab">${tag}</span>
+      </button>`;
+    }).join("");
+    box.querySelectorAll(".palette-item").forEach((el) => {
+      el.onmouseenter = () => setFeatureSelection(Number(el.dataset.featureIndex));
+      el.onclick = () => activateFeature(state.featurePalette.matches[Number(el.dataset.featureIndex)]);
+    });
+  }
+
+  function setFeatureSelection(index) {
+    const matches = state.featurePalette.matches;
+    if (!matches.length) return;
+    state.featurePalette.selected = (index + matches.length) % matches.length;
+    const box = $("featureResults");
+    box.querySelectorAll(".palette-item").forEach((el, i) => {
+      const active = i === state.featurePalette.selected;
+      el.classList.toggle("active", active);
+      el.setAttribute("aria-selected", active ? "true" : "false");
+      if (active) el.scrollIntoView({ block: "nearest" });
+    });
+  }
+
+  function openFeaturePalette(initialQuery = "") {
+    const palette = $("featurePalette");
+    const input = $("featureSearchInput");
+    if (!palette || !input) return;
+    state.featurePalette.open = true;
+    state.featurePalette.previousFocus = document.activeElement;
+    state.featurePalette.selected = 0;
+    palette.classList.remove("hidden");
+    input.value = initialQuery;
+    state.featurePalette.matches = getFeatureMatches(initialQuery);
+    renderFeatureResults();
+    setTimeout(() => { input.focus(); input.select(); }, 20);
+  }
+
+  function closeFeaturePalette() {
+    const palette = $("featurePalette");
+    if (!palette || !state.featurePalette.open) return;
+    state.featurePalette.open = false;
+    palette.classList.add("hidden");
+    if (state.featurePalette.previousFocus && state.featurePalette.previousFocus.focus) {
+      state.featurePalette.previousFocus.focus();
+    }
+  }
+
+  function activateFeature(feature) {
+    if (!feature) return;
+    const previousTab = state.activeTab;
+    closeFeaturePalette();
+    if (feature.action === "open-settings") {
+      if ($("settingsModal")) $("settingsModal").classList.remove("hidden");
+      return;
+    }
+    if (feature.action === "new-project") {
+      createNewProject();
+      return;
+    }
+    if (feature.tab && state.activeTab !== feature.tab) switchTab(feature.tab);
+    const run = () => {
+      let target = feature.target ? document.querySelector(feature.target) : null;
+      if (!target && feature.fallback) target = document.querySelector(feature.fallback);
+      if (!target && feature.tab) target = document.querySelector(`#tab-${feature.tab}`);
+      if (!target) return;
+      const parentDetails = target.closest("details");
+      if (parentDetails) parentDetails.open = true;
+      if (target.tagName === "DETAILS") target.open = true;
+      requestAnimationFrame(() => {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        target.classList.remove("spotlight");
+        void target.offsetWidth;
+        target.classList.add("spotlight");
+        setTimeout(() => target.classList.remove("spotlight"), 1900);
+      });
+    };
+    if (feature.tab && previousTab !== feature.tab) setTimeout(run, 60);
+    else run();
+  }
+
   // ---- Tabs ----
   function switchTab(tabKey) {
+    if (!TAB_META[tabKey]) tabKey = "step1";
+    state.activeTab = tabKey;
     document.querySelectorAll(".tab-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === tabKey);
     });
     document.querySelectorAll(".tab-panel").forEach((p) => {
       p.classList.toggle("active", p.id === `tab-${tabKey}`);
     });
+    renderWorkflowChrome(tabKey);
+    try {
+      history.replaceState(null, "", `#${tabKey}`);
+      localStorage.setItem("sf.activeTab", tabKey);
+    } catch (_) {}
     if (tabKey === "step3") {
       renderStep3();
     } else if (tabKey === "step4") {
@@ -137,6 +434,7 @@
         renderGameAssets();
       }
     }
+    window.scrollTo({ top: 0, behavior: "auto" });
   }
 
   // ---- Projects ----
@@ -233,6 +531,7 @@
     syncExportActionDropdown();
     renderRigEditor();
     populateStudioAssetsDropdown();
+    renderWorkflowChrome(state.activeTab);
   }
 
   function renderActionChips() {
@@ -738,6 +1037,85 @@
   function wireEvents() {
     document.querySelectorAll(".tab-btn").forEach((b) => {
       b.onclick = () => switchTab(b.dataset.tab);
+    });
+    window.addEventListener("hashchange", () => {
+      const hashTab = (window.location.hash || "").replace(/^#/, "");
+      if (TAB_META[hashTab] && hashTab !== state.activeTab) switchTab(hashTab);
+    });
+
+    if ($("btnGuideNext")) {
+      $("btnGuideNext").onclick = () => {
+        const next = TAB_META[state.activeTab] && TAB_META[state.activeTab].next;
+        if (!next) return;
+        if (next.tab) {
+          switchTab(next.tab);
+          return;
+        }
+        if (next.scroll) {
+          const target = document.querySelector(next.scroll);
+          if (!target) return;
+          const parentDetails = target.closest("details");
+          if (parentDetails) parentDetails.open = true;
+          target.scrollIntoView({ behavior: "smooth", block: "start" });
+          target.classList.remove("spotlight");
+          void target.offsetWidth;
+          target.classList.add("spotlight");
+          setTimeout(() => target.classList.remove("spotlight"), 1900);
+        }
+      };
+    }
+
+    document.querySelectorAll("[data-jump]").forEach((btn) => {
+      btn.onclick = () => {
+        const target = document.querySelector(btn.dataset.jump);
+        if (!target) return;
+        const parentDetails = target.closest("details");
+        if (parentDetails) parentDetails.open = true;
+        target.scrollIntoView({ behavior: "smooth", block: "start" });
+        target.classList.remove("spotlight");
+        void target.offsetWidth;
+        target.classList.add("spotlight");
+        setTimeout(() => target.classList.remove("spotlight"), 1900);
+      };
+    });
+
+    ["btnFeatureSearch", "btnFeatureSearchSide"].forEach((id) => {
+      if ($(id)) $(id).onclick = () => openFeaturePalette();
+    });
+    if ($("featureSearchInput")) {
+      $("featureSearchInput").oninput = (e) => {
+        state.featurePalette.selected = 0;
+        state.featurePalette.matches = getFeatureMatches(e.target.value);
+        renderFeatureResults();
+      };
+    }
+    document.querySelectorAll("[data-close-palette]").forEach((el) => {
+      el.onclick = () => closeFeaturePalette();
+    });
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        if (state.featurePalette.open) closeFeaturePalette();
+        else openFeaturePalette();
+        return;
+      }
+      if (!state.featurePalette.open) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeFeaturePalette();
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setFeatureSelection(state.featurePalette.selected + 1);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setFeatureSelection(state.featurePalette.selected - 1);
+      } else if (e.key === "Enter") {
+        const match = state.featurePalette.matches[state.featurePalette.selected];
+        if (match) {
+          e.preventDefault();
+          activateFeature(match);
+        }
+      }
     });
 
     $("projectSelect").onchange = (e) => selectProject(e.target.value);
@@ -1307,187 +1685,387 @@ Unity / UE 提示：
     return "other";
   }
 
-  function samplePiecewise(times, vals, t, duration, loop) {
+  function applyEase(alpha, mode) {
+    const a = Math.max(0, Math.min(1, alpha));
+    if (mode === "out") return 1 - Math.pow(1 - a, 3);
+    if (mode === "in") return a * a * a;
+    if (mode === "snap") return 1 - Math.pow(1 - a, 5);
+    if (mode === "inOut") return 0.5 - 0.5 * Math.cos(Math.PI * a);
+    if (mode === "backOut") {
+      const c1 = 1.70158, c3 = c1 + 1;
+      return 1 + c3 * Math.pow(a - 1, 3) + c1 * Math.pow(a - 1, 2);
+    }
+    if (mode === "hold") return a < 0.85 ? 0 : (a - 0.85) / 0.15;
+    return a;
+  }
+
+  function samplePiecewise(times, vals, t, duration, loop, eases = null) {
     const localT = loop ? ((t % duration) + duration) % duration : Math.min(t, duration);
     for (let i = 0; i < times.length - 1; i++) {
       if (localT >= times[i] && localT <= times[i + 1]) {
         const span = Math.max(1e-6, times[i + 1] - times[i]);
-        const alpha = (localT - times[i]) / span;
+        const raw = (localT - times[i]) / span;
+        const mode = Array.isArray(eases) ? eases[i] : eases;
+        const alpha = applyEase(raw, mode);
         return vals[i] + (vals[i + 1] - vals[i]) * alpha;
       }
     }
     return vals[vals.length - 1] || 0;
   }
 
-  function evalRigAnim(mode, t, role, facing = "side_right", charH = 400, isSkinnedMesh = false) {
-    if (!mode || mode === "pose") return { dx: 0, dy: 0, rot: 0 };
+  function evalRigAnim(mode, t, role, facing = "side_right", charH = 400, isSkinnedMesh = false, rigFlags = null) {
+    if (!mode || mode === "pose") return { dx: 0, dy: 0, rot: 0, sx: 1, sy: 1 };
     const dir = facing === "side_left" ? -1 : 1;
     const isCardinalFB = facing === "front" || facing === "back";
     const hRef = Math.max(60, Number(charH) || 400);
+    const hasLowerLegs = rigFlags ? Boolean(rigFlags.hasLowerLegs) : true;
+    const hasLowerArms = rigFlags ? Boolean(rigFlags.hasLowerArms) : true;
 
     if (mode === "idle") {
-      const times = [0, 0.3, 0.6, 0.9, 1.2];
-      const dur = 1.2;
-      const bob = -0.010 * hRef;
+      const times = [0, 0.24, 0.56, 0.80, 1.0];
+      const dur = 1.0;
+      const breathEases = ["out", "inOut", "in", "out"];
       if (role === "root") {
         return {
           dx: 0,
-          dy: samplePiecewise(times, [0, bob * 0.5, bob, bob * 0.5, 0], t, dur, true),
-          rot: samplePiecewise(times, [0, 0.012 * dir, 0.02 * dir, 0.012 * dir, 0], t, dur, true),
+          dy: samplePiecewise(times, [-0.008 * hRef, -0.002 * hRef, 0.006 * hRef, -0.002 * hRef, -0.008 * hRef], t, dur, true, breathEases),
+          rot: samplePiecewise(
+            times,
+            isCardinalFB
+              ? [-0.016, 0, 0.016, 0, -0.016]
+              : [-0.012 * dir, 0.006 * dir, 0.020 * dir, 0.006 * dir, -0.012 * dir],
+            t,
+            dur,
+            true,
+            breathEases
+          ),
+          sx: samplePiecewise(times, [0.985, 1.005, 1.030, 1.005, 0.985], t, dur, true, breathEases),
+          sy: samplePiecewise(times, [1.018, 0.996, 0.970, 0.996, 1.018], t, dur, true, breathEases),
         };
       }
-      if (role === "chest") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.02 * dir, -0.035 * dir, -0.02 * dir, 0], t, dur, true) };
-      if (role === "head") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.025 * dir, 0.045 * dir, 0.025 * dir, 0], t, dur, true) };
+      if (role === "chest") {
+        return {
+          dx: 0,
+          dy: 0,
+          rot: samplePiecewise(
+            times,
+            isCardinalFB ? [0.016, 0, -0.016, 0, 0.016] : [0.016 * dir, -0.008 * dir, -0.028 * dir, -0.008 * dir, 0.016 * dir],
+            t,
+            dur,
+            true,
+            breathEases
+          ),
+        };
+      }
+      if (role === "head") {
+        return {
+          dx: 0,
+          dy: samplePiecewise(times, [-0.006 * hRef, 0, 0.007 * hRef, 0, -0.006 * hRef], t - 0.14, dur, true, "inOut"),
+          rot: samplePiecewise(
+            times,
+            isCardinalFB ? [-0.026, 0, 0.026, 0, -0.026] : [-0.028 * dir, 0.006 * dir, 0.036 * dir, 0.006 * dir, -0.028 * dir],
+            t - 0.14,
+            dur,
+            true,
+            "inOut"
+          ),
+        };
+      }
       if (role === "arm_front_upper" || role === "arm_back_upper") {
-        const s = role.includes("front") ? 1 : -0.8;
-        return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.04 * s, 0.07 * s, 0.04 * s, 0], t, dur, true) };
+        let vals;
+        if (!hasLowerArms && !isCardinalFB) {
+          const bias = (role === "arm_front_upper" ? -0.08 : 0.06) * dir;
+          const sway = (role === "arm_front_upper" ? 0.06 : -0.05) * dir;
+          vals = [bias - sway, bias, bias + sway, bias, bias - sway];
+        } else {
+          const s = role.includes("front") ? 1 : (isCardinalFB ? -1 : -0.8);
+          vals = [-0.07 * s, 0, 0.07 * s, 0, -0.07 * s];
+        }
+        return { dx: 0, dy: 0, rot: samplePiecewise(times, vals, t - 0.10, dur, true, "inOut") };
       }
       if (role === "arm_front_lower" || role === "arm_back_lower") {
-        const vals = isSkinnedMesh
-          ? [-0.06 * dir, -0.12 * dir, -0.16 * dir, -0.10 * dir, -0.06 * dir]
-          : [-0.10 * dir, -0.18 * dir, -0.24 * dir, -0.16 * dir, -0.10 * dir];
-        return { dx: 0, dy: 0, rot: samplePiecewise(times, vals, t, dur, true) };
+        let vals;
+        if (isCardinalFB) {
+          const s = role.includes("front") ? 1 : -1;
+          vals = [-0.04 * s, 0.04 * s, 0.09 * s, 0.04 * s, -0.04 * s];
+        } else {
+          vals = isSkinnedMesh
+            ? [-0.06 * dir, -0.12 * dir, -0.16 * dir, -0.10 * dir, -0.06 * dir]
+            : [-0.10 * dir, -0.16 * dir, -0.22 * dir, -0.14 * dir, -0.10 * dir];
+        }
+        return { dx: 0, dy: 0, rot: samplePiecewise(times, vals, t - 0.10, dur, true, "inOut") };
       }
       if (role === "cape" || role === "tail") {
-        const amp = role === "tail" ? 0.14 : 0.11;
-        return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, amp * 0.55 * dir, amp * dir, -amp * 0.45 * dir, 0], t, dur, true) };
+        const amp = role === "tail" ? 0.20 : 0.14;
+        return {
+          dx: 0,
+          dy: 0,
+          rot: samplePiecewise(times, [-amp * 0.5 * dir, amp * 0.35 * dir, amp * dir, amp * 0.2 * dir, -amp * 0.5 * dir], t - 0.22, dur, true, "inOut"),
+        };
       }
       return { dx: 0, dy: 0, rot: 0 };
     }
 
     if (mode === "walk") {
-      const times = [0, 0.2, 0.4, 0.6, 0.8];
-      const dur = 0.8;
-      const bounce = (isCardinalFB ? -0.028 : -0.020) * hRef;
+      const times = [0, 0.125, 0.25, 0.375, 0.50];
+      const dur = 0.50;
+      const bounce = (isCardinalFB ? -0.038 : -0.032) * hRef;
+      const bounceEases = ["in", "out", "in", "out"];
       if (role === "root") {
         return {
           dx: 0,
-          dy: samplePiecewise(times, [bounce, 0, bounce, 0, bounce], t, dur, true),
+          dy: samplePiecewise(times, [bounce, 0.003 * hRef, bounce, 0.003 * hRef, bounce], t, dur, true, bounceEases),
           rot: samplePiecewise(
             times,
-            isCardinalFB ? [-0.075, 0, 0.075, 0, -0.075] : [0.04 * dir, 0.07 * dir, 0.04 * dir, 0.07 * dir, 0.04 * dir],
+            isCardinalFB ? [-0.075, 0, 0.075, 0, -0.075] : [0.035 * dir, 0.075 * dir, 0.035 * dir, 0.075 * dir, 0.035 * dir],
             t,
             dur,
-            true
+            true,
+            "inOut"
           ),
+          sx: samplePiecewise(times, [0.965, 1.045, 0.965, 1.045, 0.965], t, dur, true, bounceEases),
+          sy: samplePiecewise(times, [1.038, 0.955, 1.038, 0.955, 1.038], t, dur, true, bounceEases),
         };
       }
-      if (role === "chest") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.03 * dir, -0.02 * dir, 0.03 * dir, -0.02 * dir, 0.03 * dir], t, dur, true) };
+      if (role === "chest") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.025 * dir, -0.02 * dir, 0.025 * dir, -0.02 * dir, 0.025 * dir], t, dur, true, "inOut") };
       if (role === "head") {
-        const hv = isCardinalFB ? [0.05, 0, -0.05, 0, 0.05] : [-0.03 * dir, 0.03 * dir, -0.03 * dir, 0.03 * dir, -0.03 * dir];
-        return { dx: 0, dy: 0, rot: samplePiecewise(times, hv, t, dur, true) };
+        const hv = isCardinalFB ? [0.05, 0, -0.05, 0, 0.05] : [-0.045 * dir, 0.025 * dir, -0.045 * dir, 0.025 * dir, -0.045 * dir];
+        return {
+          dx: 0,
+          dy: samplePiecewise(times, [-0.008 * hRef, 0.009 * hRef, -0.008 * hRef, 0.009 * hRef, -0.008 * hRef], t - 0.07, dur, true, "inOut"),
+          rot: samplePiecewise(times, hv, t - 0.07, dur, true, "inOut"),
+        };
       }
       if (role === "cape" || role === "tail") {
-        const tv = isSkinnedMesh ? [0.08 * dir, 0.20 * dir, -0.10 * dir, 0.20 * dir, 0.08 * dir] : [0.14 * dir, 0.26 * dir, -0.16 * dir, 0.26 * dir, 0.14 * dir];
-        return { dx: 0, dy: 0, rot: samplePiecewise(times, tv, t, dur, true) };
+        const tv = isSkinnedMesh ? [0.16 * dir, -0.09 * dir, 0.16 * dir, -0.09 * dir, 0.16 * dir] : [0.22 * dir, -0.12 * dir, 0.22 * dir, -0.12 * dir, 0.22 * dir];
+        return { dx: 0, dy: 0, rot: samplePiecewise(times, tv, t - 0.10, dur, true, "inOut") };
       }
       if (isCardinalFB) {
-        if (role === "leg_l_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.14, 0, 0.16, 0, -0.14], t, dur, true) };
-        if (role === "leg_r_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.16, 0, -0.14, 0, 0.16], t, dur, true) };
-        if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.16, 0, -0.16, 0, 0.16], t, dur, true) };
-        if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.16, 0, 0.16, 0, -0.16], t, dur, true) };
+        if (role === "leg_l_upper") {
+          return {
+            dx: 0,
+            dy: !hasLowerLegs ? samplePiecewise(times, [-0.016 * hRef, 0, 0, 0, -0.016 * hRef], t, dur, true, "inOut") : 0,
+            rot: samplePiecewise(times, [-0.20, 0, 0.20, 0, -0.20], t, dur, true, "inOut"),
+            sy: !hasLowerLegs ? samplePiecewise(times, [0.94, 1.0, 1.0, 1.0, 0.94], t, dur, true, "inOut") : 1,
+          };
+        }
+        if (role === "leg_r_upper") {
+          return {
+            dx: 0,
+            dy: !hasLowerLegs ? samplePiecewise(times, [0, 0, -0.016 * hRef, 0, 0], t, dur, true, "inOut") : 0,
+            rot: samplePiecewise(times, [0.20, 0, -0.20, 0, 0.20], t, dur, true, "inOut"),
+            sy: !hasLowerLegs ? samplePiecewise(times, [1.0, 1.0, 0.94, 1.0, 1.0], t, dur, true, "inOut") : 1,
+          };
+        }
+        if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.20, 0, -0.20, 0, 0.20], t, dur, true, "inOut") };
+        if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.20, 0, 0.20, 0, -0.20], t, dur, true, "inOut") };
         return { dx: 0, dy: 0, rot: 0 };
       }
       if (isSkinnedMesh) {
-        if (role === "leg_l_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.20 * dir, -0.04 * dir, -0.22 * dir, 0], t, dur, true) };
-        if (role === "leg_l_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.03 * dir, 0.12 * dir, 0.26 * dir, 0.04 * dir, 0.03 * dir], t, dur, true) };
-        if (role === "leg_r_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.04 * dir, -0.22 * dir, 0, 0.20 * dir, -0.04 * dir], t, dur, true) };
-        if (role === "leg_r_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.26 * dir, 0.04 * dir, 0.03 * dir, 0.12 * dir, 0.26 * dir], t, dur, true) };
-        if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.20 * dir, 0, 0.18 * dir, 0], t, dur, true) };
-        if (role === "arm_front_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.22 * dir, -0.40 * dir, -0.14 * dir, -0.06 * dir, -0.22 * dir], t, dur, true) };
-        if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.18 * dir, 0, -0.20 * dir, 0], t, dur, true) };
-        if (role === "arm_back_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.14 * dir, -0.06 * dir, -0.22 * dir, -0.40 * dir, -0.14 * dir], t, dur, true) };
+        if (role === "leg_l_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.20 * dir, -0.04 * dir, -0.22 * dir, 0], t, dur, true, "inOut") };
+        if (role === "leg_l_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.03 * dir, 0.12 * dir, 0.26 * dir, 0.04 * dir, 0.03 * dir], t, dur, true, "inOut") };
+        if (role === "leg_r_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.04 * dir, -0.22 * dir, 0, 0.20 * dir, -0.04 * dir], t, dur, true, "inOut") };
+        if (role === "leg_r_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.26 * dir, 0.04 * dir, 0.03 * dir, 0.12 * dir, 0.26 * dir], t, dur, true, "inOut") };
+        if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.20 * dir, 0, 0.18 * dir, 0], t, dur, true, "inOut") };
+        if (role === "arm_front_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.22 * dir, -0.40 * dir, -0.14 * dir, -0.06 * dir, -0.22 * dir], t, dur, true, "inOut") };
+        if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.18 * dir, 0, -0.20 * dir, 0], t, dur, true, "inOut") };
+        if (role === "arm_back_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.14 * dir, -0.06 * dir, -0.22 * dir, -0.40 * dir, -0.14 * dir], t, dur, true, "inOut") };
         return { dx: 0, dy: 0, rot: 0 };
       }
-      if (role === "leg_l_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.28 * dir, -0.06 * dir, -0.30 * dir, 0], t, dur, true) };
-      if (role === "leg_l_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.04 * dir, 0.18 * dir, 0.46 * dir, 0.06 * dir, 0.04 * dir], t, dur, true) };
-      if (role === "leg_r_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.06 * dir, -0.30 * dir, 0, 0.28 * dir, -0.06 * dir], t, dur, true) };
-      if (role === "leg_r_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.46 * dir, 0.06 * dir, 0.04 * dir, 0.18 * dir, 0.46 * dir], t, dur, true) };
-      if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.32 * dir, 0, 0.30 * dir, 0], t, dur, true) };
-      if (role === "arm_front_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.36 * dir, -0.68 * dir, -0.24 * dir, -0.10 * dir, -0.36 * dir], t, dur, true) };
-      if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.30 * dir, 0, -0.32 * dir, 0], t, dur, true) };
-      if (role === "arm_back_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.24 * dir, -0.10 * dir, -0.36 * dir, -0.68 * dir, -0.24 * dir], t, dur, true) };
+      if (!hasLowerLegs) {
+        if (role === "leg_l_upper") {
+          return {
+            dx: 0,
+            dy: samplePiecewise(times, [0, -0.006 * hRef, -0.022 * hRef, 0, 0], t, dur, true, "inOut"),
+            rot: samplePiecewise(times, [0.03 * dir, 0.36 * dir, -0.07 * dir, -0.38 * dir, 0.03 * dir], t, dur, true, "inOut"),
+            sx: samplePiecewise(times, [1.0, 1.01, 1.02, 1.0, 1.0], t, dur, true, "inOut"),
+            sy: samplePiecewise(times, [1.0, 0.97, 0.92, 1.0, 1.0], t, dur, true, "inOut"),
+          };
+        }
+        if (role === "leg_r_upper") {
+          return {
+            dx: 0,
+            dy: samplePiecewise(times, [-0.022 * hRef, 0, 0, -0.006 * hRef, -0.022 * hRef], t, dur, true, "inOut"),
+            rot: samplePiecewise(times, [-0.07 * dir, -0.38 * dir, 0.03 * dir, 0.36 * dir, -0.07 * dir], t, dur, true, "inOut"),
+            sx: samplePiecewise(times, [1.02, 1.0, 1.0, 1.01, 1.02], t, dur, true, "inOut"),
+            sy: samplePiecewise(times, [0.92, 1.0, 1.0, 0.97, 0.92], t, dur, true, "inOut"),
+          };
+        }
+      } else {
+        if (role === "leg_l_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.28 * dir, -0.06 * dir, -0.30 * dir, 0], t, dur, true, "inOut") };
+        if (role === "leg_l_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.04 * dir, 0.18 * dir, 0.46 * dir, 0.06 * dir, 0.04 * dir], t, dur, true, "inOut") };
+        if (role === "leg_r_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.06 * dir, -0.30 * dir, 0, 0.28 * dir, -0.06 * dir], t, dur, true, "inOut") };
+        if (role === "leg_r_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0.46 * dir, 0.06 * dir, 0.04 * dir, 0.18 * dir, 0.46 * dir], t, dur, true, "inOut") };
+      }
+      if (!hasLowerArms) {
+        if (role === "arm_front_upper") {
+          return {
+            dx: samplePiecewise(times, [0, 0.006 * hRef * dir, 0, -0.006 * hRef * dir, 0], t, dur, true, "inOut"),
+            dy: samplePiecewise(times, [0, -0.005 * hRef, 0, -0.005 * hRef, 0], t, dur, true, "inOut"),
+            rot: samplePiecewise(times, [-0.06 * dir, -0.44 * dir, -0.06 * dir, 0.36 * dir, -0.06 * dir], t, dur, true, "inOut"),
+          };
+        }
+        if (role === "arm_back_upper") {
+          return {
+            dx: samplePiecewise(times, [0, -0.006 * hRef * dir, 0, 0.006 * hRef * dir, 0], t, dur, true, "inOut"),
+            dy: samplePiecewise(times, [0, -0.005 * hRef, 0, -0.005 * hRef, 0], t, dur, true, "inOut"),
+            rot: samplePiecewise(times, [-0.06 * dir, 0.36 * dir, -0.06 * dir, -0.44 * dir, -0.06 * dir], t, dur, true, "inOut"),
+          };
+        }
+      } else {
+        if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.32 * dir, 0, 0.30 * dir, 0], t, dur, true, "inOut") };
+        if (role === "arm_front_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.36 * dir, -0.68 * dir, -0.24 * dir, -0.10 * dir, -0.36 * dir], t, dur, true, "inOut") };
+        if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.30 * dir, 0, -0.32 * dir, 0], t, dur, true, "inOut") };
+        if (role === "arm_back_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [-0.24 * dir, -0.10 * dir, -0.36 * dir, -0.68 * dir, -0.24 * dir], t, dur, true, "inOut") };
+      }
       return { dx: 0, dy: 0, rot: 0 };
     }
 
     if (mode === "attack_ranged") {
-      const times = [0, 0.07, 0.13, 0.22, 0.42];
+      const times = [0, 0.07, 0.13, 0.24, 0.42];
+      const eases = ["out", "snap", "out", "backOut"];
       const dur = 0.42;
       const cycT = ((t % 0.62) + 0.62) % 0.62;
       const aimA = isCardinalFB ? -0.65 : -1.22;
-      const kickA = isCardinalFB ? -0.95 : -1.56;
+      const kickA = isCardinalFB ? -0.98 : -1.58;
       const frontLegUp = facing === "side_left" ? "leg_l_upper" : "leg_r_upper";
       const backLegUp = facing === "side_left" ? "leg_r_upper" : "leg_l_upper";
       if (role === "root") {
-        const dxScale = isCardinalFB ? 0.6 : 1.0;
+        if (isCardinalFB) {
+          return {
+            dx: 0,
+            dy: samplePiecewise(times, [0, -0.006 * hRef, 0.016 * hRef, 0.006 * hRef, 0], cycT, dur, false, eases),
+            rot: samplePiecewise(times, [0, -0.02, 0.04, 0.015, 0], cycT, dur, false, eases),
+            sx: samplePiecewise(times, [1, 0.975, 1.065, 0.99, 1], cycT, dur, false, eases),
+            sy: samplePiecewise(times, [1, 1.025, 0.935, 1.01, 1], cycT, dur, false, eases),
+          };
+        }
         return {
-          dx: samplePiecewise(times, [0, 0.010 * hRef * dir * dxScale, -0.036 * hRef * dir * dxScale, -0.020 * hRef * dir * dxScale, 0], cycT, dur, false),
-          dy: samplePiecewise(times, [0, 0.008 * hRef, 0.016 * hRef, 0.010 * hRef, 0], cycT, dur, false),
-          rot: samplePiecewise(times, [0, 0.03 * dir, -0.10 * dir, -0.05 * dir, 0], cycT, dur, false),
+          dx: samplePiecewise(times, [0, 0.010 * hRef * dir, -0.038 * hRef * dir, -0.016 * hRef * dir, 0], cycT, dur, false, eases),
+          dy: samplePiecewise(times, [0, 0.004 * hRef, 0.014 * hRef, 0.006 * hRef, 0], cycT, dur, false, eases),
+          rot: samplePiecewise(times, [0, 0.03 * dir, -0.10 * dir, -0.04 * dir, 0], cycT, dur, false, eases),
+          sx: samplePiecewise(times, [1, 0.975, 1.065, 0.99, 1], cycT, dur, false, eases),
+          sy: samplePiecewise(times, [1, 1.025, 0.935, 1.01, 1], cycT, dur, false, eases),
         };
       }
-      if (role === "chest") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.04 * dir, -0.11 * dir, -0.06 * dir, 0], cycT, dur, false) };
-      if (role === "head") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.03 * dir, 0.08 * dir, 0.04 * dir, 0], cycT, dur, false) };
-      if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, aimA * dir, kickA * dir, (aimA - 0.12) * dir, 0], cycT, dur, false) };
-      if (role === "arm_front_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.18 * dir, -0.45 * dir, -0.22 * dir, 0], cycT, dur, false) };
-      if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.55 * dir, -0.78 * dir, -0.48 * dir, 0], cycT, dur, false) };
-      if (role === "arm_back_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.42 * dir, -0.60 * dir, -0.35 * dir, 0], cycT, dur, false) };
-      if (role === frontLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.08 * dir, -0.16 * dir, -0.10 * dir, 0], cycT, dur, false) };
-      if (role === backLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.10 * dir, 0.22 * dir, 0.14 * dir, 0], cycT, dur, false) };
-      if (role === "cape" || role === "tail") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.06 * dir, -0.28 * dir, -0.14 * dir, 0], cycT, dur, false) };
+      if (role === "chest") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.04 * dir, -0.10 * dir, -0.04 * dir, 0], cycT, dur, false, eases) };
+      if (role === "head") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.03 * dir, 0.08 * dir, 0.03 * dir, 0], cycT, dur, false, eases) };
+      if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, aimA * dir, kickA * dir, (aimA - 0.12) * dir, 0], cycT, dur, false, eases) };
+      if (role === "arm_front_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.18 * dir, -0.45 * dir, -0.22 * dir, 0], cycT, dur, false, eases) };
+      if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.55 * dir, -0.78 * dir, -0.48 * dir, 0], cycT, dur, false, eases) };
+      if (role === "arm_back_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.42 * dir, -0.60 * dir, -0.35 * dir, 0], cycT, dur, false, eases) };
+      if (role === frontLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.06 * dir, -0.14 * dir, -0.08 * dir, 0], cycT, dur, false, eases) };
+      if (role === backLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.08 * dir, 0.18 * dir, 0.10 * dir, 0], cycT, dur, false, eases) };
+      if (role === "cape" || role === "tail") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.06 * dir, -0.28 * dir, -0.12 * dir, 0], cycT, dur, false, eases) };
       return { dx: 0, dy: 0, rot: 0 };
     }
 
     if (mode === "attack") {
-      const times = [0, 0.10, 0.18, 0.23, 0.29, 0.40, 0.64];
-      const dur = 0.64;
-      const cycT = ((t % 0.98) + 0.98) % 0.98;
+      // 饥荒 / 咩咩启示录节奏：蓄力压扁(0->0.14s) -> 短暂定格蓄势(0.14->0.20s) -> 极速挥砍拉伸(0.20->0.25s) -> 命中顿帧压扁(0.25->0.34s) -> 弹性回弹(0.34->0.56s)
+      const times = [0, 0.14, 0.20, 0.25, 0.34, 0.56];
+      const eases = ["out", "hold", "snap", "hold", "backOut"];
+      const dur = 0.56;
+      const cycT = ((t % 0.88) + 0.88) % 0.88;
       const frontLegUp = facing === "side_left" ? "leg_l_upper" : "leg_r_upper";
       const frontLegLow = facing === "side_left" ? "leg_l_lower" : "leg_r_lower";
       const backLegUp = facing === "side_left" ? "leg_r_upper" : "leg_l_upper";
       const backLegLow = facing === "side_left" ? "leg_r_lower" : "leg_l_lower";
+      if (isCardinalFB) {
+        const dyLift = (isSkinnedMesh ? -0.014 : -0.022) * hRef;
+        const dySlam = (isSkinnedMesh ? 0.024 : 0.036) * hRef;
+        if (role === "root") {
+          return {
+            dx: 0,
+            dy: samplePiecewise(times, [0, dyLift, dyLift, dySlam, dySlam * 0.90, 0], cycT, dur, false, eases),
+            rot: samplePiecewise(times, [0, -0.07, -0.09, 0.09, 0.07, 0], cycT, dur, false, eases),
+            sx: samplePiecewise(times, [1, 1.06, 1.08, 0.94, 1.08, 1], cycT, dur, false, eases),
+            sy: samplePiecewise(times, [1, 0.94, 0.92, 1.06, 0.92, 1], cycT, dur, false, eases),
+          };
+        }
+        if (role === "chest") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.08, -0.10, 0.11, 0.08, 0], cycT, dur, false, eases) };
+        if (role === "head") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.06, 0.08, -0.09, -0.06, 0], cycT, dur, false, eases) };
+        if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, isSkinnedMesh ? [0, -1.20, -1.35, 0.45, 0.35, 0] : [0, -2.35, -2.55, 0.55, 0.42, 0], cycT, dur, false, eases) };
+        if (role === "arm_front_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, isSkinnedMesh ? [0, -0.65, -0.75, 0.25, 0.15, 0] : [0, -0.95, -1.05, 0.30, 0.15, 0], cycT, dur, false, eases) };
+        if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.40, 0.46, -0.35, -0.25, 0], cycT, dur, false, eases) };
+        if (role === "arm_back_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.30, 0.35, -0.22, -0.14, 0], cycT, dur, false, eases) };
+        if (role === frontLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.06, 0.08, -0.14, -0.11, 0], cycT, dur, false, eases) };
+        if (role === frontLegLow) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.05, -0.06, 0.10, 0.08, 0], cycT, dur, false, eases) };
+        if (role === backLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.06, -0.08, 0.14, 0.11, 0], cycT, dur, false, eases) };
+        if (role === backLegLow) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.05, 0.06, -0.10, -0.08, 0], cycT, dur, false, eases) };
+        if (role === "cape" || role === "tail") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.22, -0.28, 0.50, 0.40, 0], cycT, dur, false, eases) };
+        return { dx: 0, dy: 0, rot: 0 };
+      }
       if (isSkinnedMesh) {
         if (role === "root") {
           return {
-            dx: samplePiecewise(times, [0, -0.010 * hRef * dir, -0.020 * hRef * dir, 0.018 * hRef * dir, 0.042 * hRef * dir, 0.036 * hRef * dir, 0], cycT, dur, false),
-            dy: samplePiecewise(times, [0, 0.008 * hRef, 0.016 * hRef, 0.022 * hRef, 0.028 * hRef, 0.024 * hRef, 0], cycT, dur, false),
-            rot: samplePiecewise(times, [0, -0.05 * dir, -0.09 * dir, 0.05 * dir, 0.13 * dir, 0.10 * dir, 0], cycT, dur, false),
+            dx: samplePiecewise(times, [0, -0.026 * hRef * dir, -0.032 * hRef * dir, 0.060 * hRef * dir, 0.052 * hRef * dir, 0], cycT, dur, false, eases),
+            dy: samplePiecewise(times, [0, 0.016 * hRef, 0.020 * hRef, 0.028 * hRef, 0.024 * hRef, 0], cycT, dur, false, eases),
+            rot: samplePiecewise(times, [0, -0.09 * dir, -0.11 * dir, 0.14 * dir, 0.11 * dir, 0], cycT, dur, false, eases),
+            sx: samplePiecewise(times, [1, 1.055, 1.075, 0.945, 1.075, 1], cycT, dur, false, eases),
+            sy: samplePiecewise(times, [1, 0.945, 0.930, 1.055, 0.930, 1], cycT, dur, false, eases),
           };
         }
-        if (role === "chest") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.05 * dir, -0.10 * dir, 0.07 * dir, 0.15 * dir, 0.12 * dir, 0], cycT, dur, false) };
-        if (role === "head") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.04 * dir, 0.08 * dir, -0.04 * dir, -0.12 * dir, -0.10 * dir, 0], cycT, dur, false) };
-        if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.60 * dir, -1.25 * dir, -0.78 * dir, -0.28 * dir, -0.18 * dir, 0], cycT, dur, false) };
-        if (role === "arm_front_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.62 * dir, -0.78 * dir, -0.48 * dir, -0.04 * dir, -0.32 * dir, 0], cycT, dur, false) };
-        if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.12 * dir, -0.22 * dir, 0.15 * dir, 0.36 * dir, 0.30 * dir, 0], cycT, dur, false) };
-        if (role === "arm_back_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.36 * dir, -0.58 * dir, -0.24 * dir, -0.10 * dir, -0.30 * dir, 0], cycT, dur, false) };
-        if (role === frontLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.08 * dir, -0.14 * dir, -0.26 * dir, -0.34 * dir, -0.30 * dir, 0], cycT, dur, false) };
-        if (role === frontLegLow) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.14 * dir, 0.22 * dir, 0.26 * dir, 0.30 * dir, 0.28 * dir, 0], cycT, dur, false) };
-        if (role === backLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.08 * dir, 0.14 * dir, 0.18 * dir, 0.22 * dir, 0.20 * dir, 0], cycT, dur, false) };
-        if (role === backLegLow) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.10 * dir, 0.16 * dir, 0.10 * dir, 0.08 * dir, 0.10 * dir, 0], cycT, dur, false) };
-        if (role === "cape" || role === "tail") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.05 * dir, -0.10 * dir, 0.18 * dir, 0.34 * dir, 0.28 * dir, 0], cycT, dur, false) };
+        if (role === "chest") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.08 * dir, -0.10 * dir, 0.14 * dir, 0.11 * dir, 0], cycT, dur, false, eases) };
+        if (role === "head") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.08 * dir, 0.10 * dir, -0.11 * dir, -0.08 * dir, 0], cycT, dur, false, eases) };
+        if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -1.25 * dir, -1.40 * dir, 0.18 * dir, 0.08 * dir, 0], cycT, dur, false, eases) };
+        if (role === "arm_front_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.78 * dir, -0.88 * dir, 0.12 * dir, -0.05 * dir, 0], cycT, dur, false, eases) };
+        if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.22 * dir, -0.28 * dir, 0.45 * dir, 0.36 * dir, 0], cycT, dur, false, eases) };
+        if (role === "arm_back_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.58 * dir, -0.64 * dir, -0.10 * dir, -0.22 * dir, 0], cycT, dur, false, eases) };
+        if (role === frontLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.12 * dir, -0.16 * dir, -0.34 * dir, -0.30 * dir, 0], cycT, dur, false, eases) };
+        if (role === frontLegLow) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.18 * dir, 0.22 * dir, 0.30 * dir, 0.25 * dir, 0], cycT, dur, false, eases) };
+        if (role === backLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.12 * dir, 0.16 * dir, 0.26 * dir, 0.22 * dir, 0], cycT, dur, false, eases) };
+        if (role === backLegLow) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.14 * dir, 0.18 * dir, 0.08 * dir, 0.10 * dir, 0], cycT, dur, false, eases) };
+        if (role === "cape" || role === "tail") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.16 * dir, -0.22 * dir, 0.42 * dir, 0.34 * dir, 0], cycT, dur, false, eases) };
         return { dx: 0, dy: 0, rot: 0 };
       }
+      const comboIdx = Math.floor(Math.max(0, t) / 0.88) % 2;
+      const isHit2 = !hasLowerArms && !isCardinalFB && !isSkinnedMesh && comboIdx === 1;
       if (role === "root") {
         return {
-          dx: samplePiecewise(times, [0, -0.014 * hRef * dir, -0.028 * hRef * dir, 0.024 * hRef * dir, 0.060 * hRef * dir, 0.052 * hRef * dir, 0], cycT, dur, false),
-          dy: samplePiecewise(times, [0, 0.012 * hRef, 0.024 * hRef, 0.032 * hRef, 0.044 * hRef, 0.038 * hRef, 0], cycT, dur, false),
-          rot: samplePiecewise(times, [0, -0.06 * dir, -0.12 * dir, 0.07 * dir, 0.17 * dir, 0.14 * dir, 0], cycT, dur, false),
+          dx: samplePiecewise(times, [0, -0.035 * hRef * dir, -0.042 * hRef * dir, 0.085 * hRef * dir, 0.072 * hRef * dir, 0], cycT, dur, false, eases),
+          dy: samplePiecewise(times, [0, 0.020 * hRef, 0.024 * hRef, isHit2 ? 0.034 * hRef : 0.030 * hRef, isHit2 ? 0.028 * hRef : 0.026 * hRef, 0], cycT, dur, false, eases),
+          rot: samplePiecewise(times, [0, -0.11 * dir, -0.14 * dir, isHit2 ? 0.19 * dir : 0.17 * dir, isHit2 ? 0.14 * dir : 0.13 * dir, 0], cycT, dur, false, eases),
+          sx: samplePiecewise(times, [1, 1.06, 1.08, 0.94, 1.09, 1], cycT, dur, false, eases),
+          sy: samplePiecewise(times, [1, 0.94, 0.92, 1.06, 0.92, 1], cycT, dur, false, eases),
         };
       }
-      if (role === "chest") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.06 * dir, -0.12 * dir, 0.09 * dir, 0.18 * dir, 0.15 * dir, 0], cycT, dur, false) };
-      if (role === "head") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.05 * dir, 0.10 * dir, -0.05 * dir, -0.15 * dir, -0.12 * dir, 0], cycT, dur, false) };
-      if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -1.15 * dir, -2.85 * dir, -1.80 * dir, -1.05 * dir, -0.50 * dir, 0], cycT, dur, false) };
-      if (role === "arm_front_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -1.15 * dir, -1.10 * dir, -0.82 * dir, -0.05 * dir, -0.56 * dir, 0], cycT, dur, false) };
-      if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.25 * dir, -0.45 * dir, 0.25 * dir, 0.68 * dir, 0.56 * dir, 0], cycT, dur, false) };
-      if (role === "arm_back_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.70 * dir, -1.05 * dir, -0.45 * dir, -0.20 * dir, -0.55 * dir, 0], cycT, dur, false) };
-      if (role === frontLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.14 * dir, -0.24 * dir, -0.44 * dir, -0.56 * dir, -0.50 * dir, 0], cycT, dur, false) };
-      if (role === frontLegLow) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.22 * dir, 0.36 * dir, 0.42 * dir, 0.48 * dir, 0.44 * dir, 0], cycT, dur, false) };
-      if (role === backLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.12 * dir, 0.20 * dir, 0.25 * dir, 0.30 * dir, 0.28 * dir, 0], cycT, dur, false) };
-      if (role === backLegLow) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.16 * dir, 0.26 * dir, 0.14 * dir, 0.10 * dir, 0.12 * dir, 0], cycT, dur, false) };
-      if (role === "cape" || role === "tail") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.08 * dir, -0.15 * dir, 0.28 * dir, 0.54 * dir, 0.44 * dir, 0], cycT, dur, false) };
+      if (role === "chest") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.09 * dir, -0.12 * dir, 0.17 * dir, 0.13 * dir, 0], cycT, dur, false, eases) };
+      if (role === "head") {
+        return {
+          dx: 0,
+          dy: samplePiecewise(times, [0, 0.008 * hRef, 0.010 * hRef, -0.006 * hRef, 0.009 * hRef, 0], cycT, dur, false, eases),
+          rot: samplePiecewise(times, [0, 0.09 * dir, 0.11 * dir, -0.13 * dir, -0.09 * dir, 0], cycT, dur, false, eases),
+        };
+      }
+      if (!hasLowerArms) {
+        if (comboIdx === 0) {
+          // Hit 1: 自下而上撩斩 (Rising Slash — zero face clipping)
+          if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.78 * dir, 0.95 * dir, -1.60 * dir, -1.45 * dir, 0], cycT, dur, false, eases) };
+          if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.55 * dir, -0.72 * dir, 0.68 * dir, 0.55 * dir, 0], cycT, dur, false, eases) };
+        } else {
+          // Hit 2: 自上而下斜劈 (Downward Cross-Slash — lifts in front of shoulder, zero face clipping)
+          if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -1.55 * dir, -1.75 * dir, 0.52 * dir, 0.38 * dir, 0], cycT, dur, false, eases) };
+          if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.45 * dir, 0.60 * dir, -0.65 * dir, -0.50 * dir, 0], cycT, dur, false, eases) };
+        }
+      } else {
+        if (role === "arm_front_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -2.55 * dir, -2.75 * dir, 0.38 * dir, 0.22 * dir, 0], cycT, dur, false, eases) };
+        if (role === "arm_front_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -1.10 * dir, -1.20 * dir, 0.20 * dir, -0.10 * dir, 0], cycT, dur, false, eases) };
+        if (role === "arm_back_upper") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.35 * dir, -0.45 * dir, 0.72 * dir, 0.56 * dir, 0], cycT, dur, false, eases) };
+        if (role === "arm_back_lower") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.75 * dir, -0.90 * dir, -0.15 * dir, -0.30 * dir, 0], cycT, dur, false, eases) };
+      }
+      if (!hasLowerLegs) {
+        if (role === frontLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.14 * dir, -0.18 * dir, -0.40 * dir, -0.35 * dir, 0], cycT, dur, false, eases) };
+        if (role === backLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.12 * dir, 0.16 * dir, 0.32 * dir, 0.28 * dir, 0], cycT, dur, false, eases) };
+      } else {
+        if (role === frontLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.22 * dir, -0.28 * dir, -0.58 * dir, -0.50 * dir, 0], cycT, dur, false, eases) };
+        if (role === frontLegLow) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.28 * dir, 0.34 * dir, 0.48 * dir, 0.42 * dir, 0], cycT, dur, false, eases) };
+        if (role === backLegUp) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.18 * dir, 0.22 * dir, 0.38 * dir, 0.34 * dir, 0], cycT, dur, false, eases) };
+        if (role === backLegLow) return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, 0.20 * dir, 0.26 * dir, 0.12 * dir, 0.10 * dir, 0], cycT, dur, false, eases) };
+      }
+      if (role === "cape" || role === "tail") return { dx: 0, dy: 0, rot: samplePiecewise(times, [0, -0.24 * dir, -0.30 * dir, 0.56 * dir, 0.44 * dir, 0], cycT, dur, false, eases) };
       return { dx: 0, dy: 0, rot: 0 };
     }
-    return { dx: 0, dy: 0, rot: 0 };
+    return { dx: 0, dy: 0, rot: 0, sx: 1, sy: 1 };
   }
 
   function mulMat2D(m1, m2) {
@@ -1505,11 +2083,16 @@ Unity / UE 提示：
     return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
   }
 
-  function computeRigTransforms(items, animMode, t, facing, testRots, charH = 400, isSkinnedMesh = false) {
+  function computeRigTransforms(items, animMode, t, facing, testRots, charH = 400, isSkinnedMesh = false, groundAnchor = null) {
     const byId = new Map(items.map((x) => [x.id, x]));
     const childrenMap = new Map();
     const roots = [];
+    let hasLowerLegs = false;
+    let hasLowerArms = false;
     items.forEach((it) => {
+      const r = classifyRigRole(it.name || it.id, !it.parent_id, facing);
+      if (r === "leg_l_lower" || r === "leg_r_lower") hasLowerLegs = true;
+      if (r === "arm_front_lower" || r === "arm_back_lower") hasLowerArms = true;
       if (it.parent_id && byId.has(it.parent_id) && it.parent_id !== it.id) {
         if (!childrenMap.has(it.parent_id)) childrenMap.set(it.parent_id, []);
         childrenMap.get(it.parent_id).push(it);
@@ -1517,6 +2100,7 @@ Unity / UE 提示：
         roots.push(it);
       }
     });
+    const rigFlags = { hasLowerLegs, hasLowerArms };
 
     const result = new Map();
     const visited = new Set();
@@ -1525,19 +2109,37 @@ Unity / UE 提示：
       if (visited.has(item.id)) return;
       visited.add(item.id);
       const role = classifyRigRole(item.name || item.id, isRootNode, facing);
-      const anim = evalRigAnim(animMode, t, role, facing, charH, isSkinnedMesh);
+      const anim = evalRigAnim(animMode, t, role, facing, charH, isSkinnedMesh, rigFlags);
       const manualRad = (((testRots && testRots[item.id]) || 0) * Math.PI) / 180;
       const rot = anim.rot + manualRad;
       const cos = Math.cos(rot), sin = Math.sin(rot);
-      const dx = isRootNode ? anim.dx : 0;
-      const dy = isRootNode ? anim.dy : 0;
+      const dx = Number(anim.dx || 0);
+      const dy = Number(anim.dy || 0);
       const relX = Number(item.pos_x || 0) - parentPos[0] + dx;
       const relY = Number(item.pos_y || 0) - parentPos[1] + dy;
-      const localM = [cos, sin, -sin, cos, relX, relY];
-      const M = parentM ? mulMat2D(parentM, localM) : localM;
+      const bsx = Number(anim.sx ?? 1);
+      const bsy = Number(anim.sy ?? 1);
+      const localM = !isRootNode
+        ? [cos * bsx, sin * bsx, -sin * bsy, cos * bsy, relX, relY]
+        : [cos, sin, -sin, cos, relX, relY];
+      let M;
+      if (isRootNode) {
+        const sx = bsx;
+        const sy = bsy;
+        if (sx !== 1 || sy !== 1) {
+          const [gx, gy] = groundAnchor || [Number(item.pos_x || 0), Number(item.pos_y || 0) + charH * 0.35];
+          const G = [sx, 0, 0, sy, gx * (1 - sx), gy * (1 - sy)];
+          const scaledLocal = mulMat2D(G, localM);
+          M = parentM ? mulMat2D(parentM, scaledLocal) : scaledLocal;
+        } else {
+          M = parentM ? mulMat2D(parentM, localM) : localM;
+        }
+      } else {
+        M = parentM ? mulMat2D(parentM, localM) : localM;
+      }
       const restInv = [1, 0, 0, 1, -Number(item.pos_x || 0), -Number(item.pos_y || 0)];
       const S = mulMat2D(M, restInv);
-      result.set(item.id, { M, S, worldPos: [M[4], M[5]], role });
+      result.set(item.id, { M, S, worldPos: [M[4], M[5]], role, anim });
 
       (childrenMap.get(item.id) || []).forEach((ch) => {
         visit(ch, M, [Number(item.pos_x || 0), Number(item.pos_y || 0)], false);
@@ -1586,11 +2188,13 @@ Unity / UE 提示：
 
     const contentW = Math.max(32, maxX - minX);
     const contentH = Math.max(32, maxY - minY);
-    const baseScale = Math.min((canvas.width - 32) / (contentW * 1.24), (canvas.height - 32) / (contentH * 1.24));
+    const footX = (minX + maxX) * 0.5;
+    const footY = maxY;
+    const baseScale = Math.min((canvas.width - 32) / (contentW * 1.28), (canvas.height - 32) / (contentH * 1.38));
     const scale = baseScale * (state.rigEditor.zoom || 1.0);
     const ox = canvas.width / 2 - ((minX + maxX) / 2) * scale + (state.rigEditor.panX || 0);
-    const oy = canvas.height / 2 - ((minY + maxY) / 2) * scale + (state.rigEditor.panY || 0);
-    return { sw, sh, scale, ox, oy, contentH };
+    const oy = canvas.height / 2 - ((minY + maxY) / 2) * scale + 0.03 * contentH * scale + (state.rigEditor.panY || 0);
+    return { sw, sh, scale, ox, oy, contentH, footX, footY };
   }
 
   function syncRigRotSlider() {
@@ -1693,7 +2297,6 @@ Unity / UE 提示：
     const p = state.currentProject;
     const rig = p && p.rig ? p.rig : null;
     const presets = (rig && Array.isArray(rig.presets)) ? rig.presets : [];
-    const hasRig = Boolean(rig && ((rig.parts && rig.parts.length > 0) || rig.skinned_mesh));
 
     sel.innerHTML = "";
     if (presets.length === 0) {
@@ -1710,17 +2313,24 @@ Unity / UE 提示：
       presets.forEach((pr) => {
         const opt = document.createElement("option");
         opt.value = pr.id;
-        const countStr = pr.rig_mode === "skinned_mesh" ? `${(pr.bones || []).length}骨` : `${(pr.parts || []).length}件`;
-        opt.textContent = `${pr.name} (${countStr})`;
+        const isMesh = pr.rig_mode === "skinned_mesh";
+        const count = isMesh ? (pr.bones || []).length : (pr.parts || []).length;
+        const modeTag = isMesh ? "软蒙皮" : "刚体";
+        const facingMap = { front: "正面", back: "背面", side_right: "右", side_left: "左" };
+        const facingTag = facingMap[pr.facing] || "右";
+        const countStr = count === 0 ? `${facingTag}·${modeTag}·空方案` : (isMesh ? `${facingTag}·${modeTag}·${count}骨` : `${facingTag}·${modeTag}·${count}件`);
+        opt.textContent = `${pr.name} [${countStr}]`;
         if (pr.id === state.rigEditor.selectedPresetId) opt.selected = true;
         sel.appendChild(opt);
       });
     }
 
     const hasPreset = presets.length > 0 && Boolean(state.rigEditor.selectedPresetId);
-    if (btnSave) btnSave.disabled = !hasRig;
+    const btnCreateEmpty = $("btnRigCreateEmptyPreset");
+    if (btnCreateEmpty) btnCreateEmpty.disabled = !p;
+    if (btnSave) btnSave.disabled = !p;
     if (btnLoad) btnLoad.disabled = !hasPreset;
-    if (btnOver) btnOver.disabled = !hasPreset || !hasRig;
+    if (btnOver) btnOver.disabled = !hasPreset || !p;
     if (btnDel) btnDel.disabled = !hasPreset;
   }
 
@@ -1821,28 +2431,58 @@ Unity / UE 提示：
     }
   }
 
+  function updateRigStrategySummary() {
+    const summary = $("rigStrategySummary");
+    if (!summary) return;
+    const strategyLabels = {
+      skinned_mesh: "单图软蒙皮网格",
+      auto: "自动识别整图 / 平铺图",
+      connected: "平铺连通域切片",
+      whole_body: "强制整图分件",
+    };
+    const facingLabels = { side_right: "朝右", side_left: "朝左", front: "正面", back: "背面" };
+    const strategy = $("rigSplitStrategy") ? $("rigSplitStrategy").value : "skinned_mesh";
+    const facing = $("rigFacing") ? $("rigFacing").value : "side_right";
+    summary.textContent = `${strategyLabels[strategy] || strategy} · ${facingLabels[facing] || facing}`;
+  }
+
   function renderRigEditor() {
     updateRigDownloadRefLink();
     renderRigPresets();
+    updateRigStrategySummary();
     const p = state.currentProject;
     const rig = p && p.rig ? p.rig : null;
+    const activeMode = getActiveRigMode(rig);
+    const hasRig = Boolean(rig && (((rig.parts || []).length > 0) || rig.skinned_mesh));
     const listEl = $("rigPartsList");
     const badge = $("rigStatsBadge");
     const quickBar = $("rigQuickActions");
     const btnMeshMode = $("rigModeSwitchMesh");
     const btnPartsMode = $("rigModeSwitchParts");
+    const importStatus = $("rigImportStatus");
+    if (importStatus) {
+      if (!hasRig) importStatus.textContent = "等待素材";
+      else if (activeMode === "skinned_mesh") importStatus.textContent = `已生成 · 软蒙皮 ${((rig.skinned_mesh.bones || []).length)} 骨`;
+      else importStatus.textContent = `已生成 · 刚体 ${(rig.parts || []).length} 件`;
+    }
     renderRigViewBar(rig);
     renderRigBuildsUI(rig);
 
-    if (!rig || ((!rig.parts || rig.parts.length === 0) && !rig.skinned_mesh)) {
+    if (!hasRig) {
       if (badge) badge.textContent = "未生成";
       if (quickBar) quickBar.innerHTML = "";
-      listEl.innerHTML = `<p class="hint">请先在左侧上传拆件平铺图或直接点击「用当前立绘生成」，推荐使用「单图软蒙皮网格」或「平铺图连通域切片」。</p>`;
+      [btnMeshMode, btnPartsMode].forEach((btn) => {
+        if (!btn) return;
+        btn.disabled = true;
+        btn.classList.remove("btn-primary");
+        btn.classList.add("btn-outline");
+      });
+      if ($("rigPartsSummary")) $("rigPartsSummary").textContent = "绑定尚未生成";
+      listEl.innerHTML = `<div class="rig-empty-state"><strong>还没有可编辑的部件</strong><span>在上方「准备骨骼素材」选择一种方式：上传拆件平铺图，或直接用当前立绘生成软蒙皮网格。</span></div>`;
       drawRigCanvas();
       return;
     }
 
-    const activeMode = getActiveRigMode(rig);
     const hasParts = Boolean(rig.parts && rig.parts.length > 0);
     const hasMesh = Boolean(rig.skinned_mesh && rig.skinned_mesh.vertices);
 
@@ -1862,6 +2502,7 @@ Unity / UE 提示：
     if ($("rigFacing") && rig.facing) {
       $("rigFacing").value = rig.facing;
     }
+    updateRigStrategySummary();
 
     listEl.innerHTML = "";
 
@@ -1869,6 +2510,7 @@ Unity / UE 提示：
       const sm = rig.skinned_mesh;
       const bones = sm.bones || [];
       if (badge) badge.textContent = `软蒙皮 · ${sm.vertices.length}点 / ${sm.triangles.length}面 / ${bones.length}骨`;
+      if ($("rigPartsSummary")) $("rigPartsSummary").textContent = `${bones.length} 根骨骼 · 点击选中，拖动关节或修改父级`;
 
       const meshKey = `${p.id}:${sm.rel_path}:${sm.width}x${sm.height}`;
       if (state.rigEditor.meshImgKey !== meshKey || !state.rigEditor.meshImg) {
@@ -1943,6 +2585,7 @@ Unity / UE 提示：
     } else {
       const parts = rig.parts || [];
       if (badge) badge.textContent = `刚体拆件 · ${parts.length} 个部件`;
+      if ($("rigPartsSummary")) $("rigPartsSummary").textContent = `${parts.length} 个部件 · 点击行选中，可直接拖动画布`;
 
       parts.forEach((pt) => {
         const key = `${p.id}:${pt.file}`;
@@ -1985,6 +2628,7 @@ Unity / UE 提示：
 
         const nameInp = document.createElement("input");
         nameInp.type = "text";
+        nameInp.className = "rig-part-name";
         nameInp.value = pt.name;
         nameInp.onclick = (e) => e.stopPropagation();
         nameInp.onchange = (e) => {
@@ -2033,13 +2677,14 @@ Unity / UE 提示：
 
         const symSel = document.createElement("select");
         symSel.title = "换装插槽 (OverrideSymbol)";
-        symSel.style.maxWidth = "96px";
         [
           ["", "素体(不换)"],
           ["swap_body", "swap_body"],
           ["swap_hat", "swap_hat"],
           ["swap_back", "swap_back"],
           ["swap_weapon", "swap_weapon"],
+          ["swap_offhand", "swap_offhand"],
+          ["swap_face", "swap_face"],
         ].forEach(([val, lbl]) => {
           const o = document.createElement("option");
           o.value = val;
@@ -2054,7 +2699,7 @@ Unity / UE 提示：
         };
 
         const maskBtn = document.createElement("button");
-        maskBtn.className = "btn btn-sm btn-outline";
+        maskBtn.className = "btn btn-sm btn-outline rig-mask-btn";
         maskBtn.textContent = "修遮罩";
         maskBtn.onclick = (e) => {
           e.stopPropagation();
@@ -2064,13 +2709,27 @@ Unity / UE 提示：
           renderRigEditor();
         };
 
-        row.appendChild(thumb);
-        row.appendChild(nameInp);
-        row.appendChild(symSel);
-        row.appendChild(parentSel);
-        row.appendChild(zInp);
-        row.appendChild(rotInp);
-        row.appendChild(maskBtn);
+        const mainRow = document.createElement("div");
+        mainRow.className = "rig-part-main";
+        mainRow.append(thumb, nameInp, maskBtn);
+
+        const makeField = (labelText, control) => {
+          const field = document.createElement("div");
+          field.className = "rig-field";
+          const lbl = document.createElement("label");
+          lbl.textContent = labelText;
+          field.append(lbl, control);
+          return field;
+        };
+        const fields = document.createElement("div");
+        fields.className = "rig-part-fields";
+        fields.append(
+          makeField("换装插槽", symSel),
+          makeField("父部件", parentSel),
+          makeField("Z 层级", zInp),
+          makeField("基准角 °", rotInp)
+        );
+        row.append(mainRow, fields);
         listEl.appendChild(row);
       });
     }
@@ -2314,6 +2973,173 @@ Unity / UE 提示：
     }
   }
 
+  function drawDecoupledWeaponAttackFX(ctx, opts) {
+    const {
+      anchorX, anchorY, handX, handY, dir, scale, t, animMode, weaponImg, isHitstop, hasLowerArms = true
+    } = opts;
+    if (animMode !== "attack") return;
+    const times = [0, 0.14, 0.20, 0.25, 0.34, 0.56];
+    const eases = ["out", "hold", "snap", "hold", "backOut"];
+    const dur = 0.56;
+    const cycT = ((t % 0.88) + 0.88) % 0.88;
+    const comboIdx = Math.floor(Math.max(0, t) / 0.88) % 2;
+    const isRising = !hasLowerArms && comboIdx === 0;
+    const isDownCombo = !hasLowerArms && comboIdx === 1;
+
+    // 独立挂点武器角度（相对正前方水平线，-为向上/后蓄力，+为向下挥砍穿透）
+    let restA = -0.35, windA = -2.15, windHoldA = -2.25, slashEndA = 1.12, slashHoldA = 1.20;
+    let aStart = -1.65, aEndTarget = 1.05, arcCCW = false;
+    if (isRising) {
+      // Hit 1: 自下而上撩斩 (BOTTOM -> FRONT -> TOP)
+      restA = 0.35; windA = 2.15; windHoldA = 2.30; slashEndA = -0.85; slashHoldA = -0.95;
+      aStart = 1.35; aEndTarget = -1.25; arcCCW = true;
+    } else if (isDownCombo) {
+      // Hit 2: 自上而下斜劈 (TOP -> FRONT -> BOTTOM)
+      restA = 0.35; windA = -1.35; windHoldA = -1.50; slashEndA = 1.25; slashHoldA = 1.35;
+      aStart = -1.35; aEndTarget = 1.25; arcCCW = false;
+    }
+    const wepAngle = samplePiecewise(times, [restA, windA, windHoldA, slashEndA, slashHoldA, restA], cycT, dur, false, eases);
+    const useHand = handX != null && handY != null;
+    const orbitR = useHand ? 0 : 46 * scale;
+    const wepLen = 148 * scale;
+    const arcOuter = 46 * scale + wepLen * 0.96;
+    const arcInner = 46 * scale + wepLen * 0.36;
+
+    ctx.save();
+    ctx.translate(anchorX, anchorY);
+    if (dir < 0) ctx.scale(-1, 1);
+
+    // 1. 挥砍残影弧（Slash Smear Crescent，仅在挥砍与顿帧阶段显示）
+    if (cycT >= 0.195 && cycT <= 0.38) {
+      const pSlash = Math.min(1, Math.max(0, (cycT - 0.20) / 0.055));
+      const fade = cycT <= 0.26 ? 1 : Math.max(0, 1 - (cycT - 0.26) / 0.12);
+      const aEnd = aStart + (aEndTarget - aStart) * Math.max(0.25, pSlash);
+
+      ctx.save();
+      ctx.globalAlpha = 0.85 * fade;
+      const grad = ctx.createRadialGradient(0, 0, arcInner, 0, 0, arcOuter);
+      grad.addColorStop(0, "rgba(255, 196, 84, 0.0)");
+      grad.addColorStop(0.6, "rgba(255, 224, 130, 0.58)");
+      grad.addColorStop(1, "rgba(255, 255, 255, 0.97)");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, 0, arcOuter, aStart, aEnd, arcCCW);
+      ctx.arc(0, 0, arcInner, aEnd, aStart, !arcCCW);
+      ctx.closePath();
+      ctx.fill();
+
+      // 锋利高光前缘
+      ctx.strokeStyle = `rgba(255,255,255,${0.95 * fade})`;
+      ctx.lineWidth = Math.max(2, 4.5 * scale);
+      ctx.beginPath();
+      const leadStart = arcCCW ? Math.min(aStart, aEnd + 0.95) : Math.max(aStart, aEnd - 0.95);
+      ctx.arc(0, 0, arcOuter - 2 * scale, leadStart, aEnd, arcCCW);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 2. 命中星芒闪烁（Hit-flash Burst）
+    if (cycT >= 0.245 && cycT <= 0.32) {
+      const bf = 1 - (cycT - 0.245) / 0.075;
+      const burstA = hasLowerArms ? aEndTarget * 0.65 : aEndTarget * 0.72;
+      const hx = Math.cos(burstA) * (46 * scale + wepLen * 0.78);
+      const hy = Math.sin(burstA) * (46 * scale + wepLen * 0.78);
+      const br = (28 + 20 * (1 - bf)) * scale;
+      ctx.save();
+      ctx.translate(hx, hy);
+      ctx.globalAlpha = bf;
+      ctx.fillStyle = "#fff8dc";
+      ctx.beginPath();
+      for (let i = 0; i < 8; i++) {
+        const ang = (i * Math.PI) / 4;
+        const r = i % 2 === 0 ? br : br * 0.24;
+        if (i === 0) ctx.moveTo(Math.cos(ang) * r, Math.sin(ang) * r);
+        else ctx.lineTo(Math.cos(ang) * r, Math.sin(ang) * r);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 3. 蓄力闪光提示（Anticipation Glint）
+    if (cycT >= 0.12 && cycT <= 0.20) {
+      const gf = Math.sin(((cycT - 0.12) / 0.08) * Math.PI);
+      const glintA = hasLowerArms ? windA : aStart;
+      const gx = Math.cos(glintA) * (46 * scale + wepLen * 0.78);
+      const gy = Math.sin(glintA) * (46 * scale + wepLen * 0.78);
+      ctx.save();
+      ctx.translate(gx, gy);
+      ctx.globalAlpha = gf * 0.9;
+      ctx.fillStyle = "#ffffff";
+      const gr = 14 * scale;
+      ctx.beginPath();
+      ctx.moveTo(0, -gr); ctx.lineTo(gr * 0.25, -gr * 0.25);
+      ctx.lineTo(gr, 0); ctx.lineTo(gr * 0.25, gr * 0.25);
+      ctx.lineTo(0, gr); ctx.lineTo(-gr * 0.25, gr * 0.25);
+      ctx.lineTo(-gr, 0); ctx.lineTo(-gr * 0.25, -gr * 0.25);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.restore();
+
+    // 4. 独立轨道挂点武器（有 weapon_slot 时直接锚定在手上，否则绕挥砍中心轨道旋转）
+    ctx.save();
+    if (useHand) {
+      ctx.translate(handX, handY);
+    } else {
+      ctx.translate(anchorX, anchorY);
+    }
+    if (dir < 0) ctx.scale(-1, 1);
+    ctx.rotate(wepAngle);
+    if (orbitR) ctx.translate(orbitR, 0);
+    if (weaponImg && weaponImg.complete && weaponImg.naturalWidth) {
+      const drawW = wepLen;
+      const drawH = drawW * (weaponImg.naturalHeight / Math.max(1, weaponImg.naturalWidth));
+      ctx.drawImage(weaponImg, -drawW * 0.12, -drawH * 0.5, drawW, drawH);
+    } else {
+      // 占位大砍刀（木柄 + 护手 + 厚刃）
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      // 木柄
+      ctx.fillStyle = "#7c4a26";
+      ctx.strokeStyle = "#2b1b12";
+      ctx.lineWidth = Math.max(1.5, 2.5 * scale);
+      ctx.beginPath();
+      ctx.roundRect(-22 * scale, -6 * scale, 42 * scale, 12 * scale, 4 * scale);
+      ctx.fill();
+      ctx.stroke();
+      // 护手
+      ctx.fillStyle = "#d99b26";
+      ctx.beginPath();
+      ctx.roundRect(14 * scale, -22 * scale, 10 * scale, 44 * scale, 3 * scale);
+      ctx.fill();
+      ctx.stroke();
+      // 刀刃
+      ctx.fillStyle = isHitstop ? "#ffffff" : "#dce6f2";
+      ctx.beginPath();
+      ctx.moveTo(24 * scale, -14 * scale);
+      ctx.lineTo(wepLen * 0.80, -18 * scale);
+      ctx.lineTo(wepLen, -2 * scale);
+      ctx.lineTo(wepLen * 0.72, 16 * scale);
+      ctx.lineTo(24 * scale, 12 * scale);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // 刀背高光
+      ctx.fillStyle = "rgba(255,255,255,0.6)";
+      ctx.beginPath();
+      ctx.moveTo(28 * scale, -11 * scale);
+      ctx.lineTo(wepLen * 0.76, -14 * scale);
+      ctx.lineTo(wepLen * 0.72, -6 * scale);
+      ctx.lineTo(28 * scale, -4 * scale);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
   function drawRigCanvas() {
     const canvas = $("rigCanvas");
     if (!canvas) return;
@@ -2327,7 +3153,8 @@ Unity / UE 提示：
     const rig = p && p.rig ? p.rig : null;
     if (!rig || ((!rig.parts || rig.parts.length === 0) && !rig.skinned_mesh)) return;
 
-    const { scale, ox, oy, contentH } = getRigViewport(rig, canvas);
+    const { scale, ox, oy, contentH, footX, footY: groundFootY } = getRigViewport(rig, canvas);
+    const groundAnchor = [footX, groundFootY];
     const activeMode = getActiveRigMode(rig);
     const animMode = state.rigEditor.animMode || "pose";
     const t = state.rigEditor.animTime || 0;
@@ -2351,7 +3178,15 @@ Unity / UE 提示：
       ctx.lineTo(w - 20, footY);
       ctx.stroke();
 
-      const xforms = computeRigTransforms(bones, animMode, t, facing, testRots, contentH, true);
+      const xforms = computeRigTransforms(bones, animMode, t, facing, testRots, contentH, true, groundAnchor);
+      let smHitShakeX = 0;
+      if (animMode === "attack") {
+        const atkCyc = ((t % 0.88) + 0.88) % 0.88;
+        if (atkCyc >= 0.245 && atkCyc <= 0.315) {
+          smHitShakeX = Math.sin(atkCyc * 210) * 2.8 * (1 - (atkCyc - 0.245) / 0.07);
+        }
+      }
+      const smOx = ox + smHitShakeX;
 
       // Compute LBS deformed vertex positions in canvas coordinates
       const defCanvas = new Array(verts.length);
@@ -2376,7 +3211,7 @@ Unity / UE 提示：
           wx /= wSum;
           wy /= wSum;
         }
-        defCanvas[v] = [ox + wx * scale, oy + wy * scale];
+        defCanvas[v] = [smOx + wx * scale, oy + wy * scale];
       }
 
       // Draw textured deformed triangles
@@ -2514,7 +3349,7 @@ Unity / UE 提示：
       return { dx: (pt.pos_x - rootPt.pos_x) * 0.35, dy: (pt.pos_y - rootPt.pos_y) * 0.35 };
     };
 
-    const xforms = computeRigTransforms(parts, animMode, t, facing, testRots, contentH, false);
+    const xforms = computeRigTransforms(parts, animMode, t, facing, testRots, contentH, false, groundAnchor);
     const activeBuild = getActiveRigBuild(rig);
     const activeView = rig.active_view || (facing === "front" ? "front" : (facing === "back" ? "back" : "side"));
     const showGhost = Boolean(state.rigEditor.showGhost && activeBuild && animMode === "pose");
@@ -2522,8 +3357,79 @@ Unity / UE 提示：
     const playOffX = state.rigEditor.playtest && state.rigEditor.playtest.enabled ? state.rigEditor.playtest.x : 0;
     const playOffY = state.rigEditor.playtest && state.rigEditor.playtest.enabled ? state.rigEditor.playtest.y : 0;
     const anchorCenterX = rootPt ? rootPt.pos_x : (w * 0.5 - ox) / Math.max(0.001, scale);
-    const effOx = ox + playOffX;
+    let hitShakeX = 0;
+    if (animMode === "attack") {
+      const atkCyc = ((t % 0.88) + 0.88) % 0.88;
+      if (atkCyc >= 0.245 && atkCyc <= 0.315) {
+        hitShakeX = Math.sin(atkCyc * 210) * 2.8 * (1 - (atkCyc - 0.245) / 0.07);
+      }
+    }
+    const baseEffOx = ox + playOffX;
+    const effOx = baseEffOx + hitShakeX;
     const effOy = oy + playOffY;
+
+    // 2.5D 动态地面接触阴影 + 脚步/前冲扬尘粒子（绘制在角色部件之前）
+    {
+      const rootXfSh = rootPt ? xforms.get(rootPt.id) : null;
+      const rootDx = rootXfSh && rootXfSh.anim ? Number(rootXfSh.anim.dx || 0) : 0;
+      const rootDy = rootXfSh && rootXfSh.anim ? Number(rootXfSh.anim.dy || 0) : 0;
+      const rootSx = rootXfSh && rootXfSh.anim && rootXfSh.anim.sx != null ? Number(rootXfSh.anim.sx) : 1;
+      const rawDirSh = facing === "side_left" ? -1 : 1;
+      const dirSignSh = rawDirSh * (flipX ? -1 : 1);
+      const mirrorCxSh = baseEffOx + anchorCenterX * scale;
+      const rawShadowX = baseEffOx + (footX + rootDx) * scale;
+      const shadowX = flipX ? (2 * mirrorCxSh - rawShadowX) : rawShadowX;
+      const shadowY = effOy + groundFootY * scale + 2 * scale;
+      const liftFactor = Math.max(0.72, Math.min(1.16, 1 + rootDy / Math.max(1, contentH * 0.22))) * (0.5 + 0.5 * rootSx);
+      const shRx = Math.max(18, contentH * 0.20 * scale * liftFactor);
+      const shRy = Math.max(6, contentH * 0.048 * scale * liftFactor);
+
+      ctx.save();
+      ctx.translate(shadowX, shadowY);
+      ctx.scale(1, shRy / shRx);
+      const shGrad = ctx.createRadialGradient(0, 0, shRx * 0.1, 0, 0, shRx);
+      shGrad.addColorStop(0, "rgba(8, 12, 20, 0.42)");
+      shGrad.addColorStop(0.65, "rgba(8, 12, 20, 0.20)");
+      shGrad.addColorStop(1, "rgba(8, 12, 20, 0.0)");
+      ctx.fillStyle = shGrad;
+      ctx.beginPath();
+      ctx.arc(0, 0, shRx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      const drawDustCluster = (cx, cy, ageNorm, puffScale, driftDir) => {
+        const a = Math.max(0, Math.min(1, ageNorm));
+        const alpha = (1 - a) * (1 - a) * 0.55;
+        if (alpha <= 0.02) return;
+        ctx.save();
+        ctx.fillStyle = `rgba(226, 214, 192, ${alpha.toFixed(3)})`;
+        for (let i = 0; i < 3; i++) {
+          const px = cx + driftDir * (10 + i * 11 + a * (26 + i * 9)) * scale * puffScale;
+          const py = cy - (3 + i * 3 + a * (14 + i * 5)) * scale * puffScale;
+          const pr = (6 + i * 2 + a * (12 + i * 3)) * scale * puffScale;
+          ctx.beginPath();
+          ctx.arc(px, py, Math.max(1.5, pr), 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      };
+
+      if (animMode === "walk") {
+        const wt = ((t % 0.50) + 0.50) % 0.50;
+        [0.125, 0.375].forEach((trig) => {
+          let dt = wt - trig;
+          if (dt < 0) dt += 0.50;
+          if (dt >= 0 && dt <= 0.18) {
+            drawDustCluster(shadowX - dirSignSh * 6 * scale, shadowY, dt / 0.18, 0.85, -dirSignSh);
+          }
+        });
+      } else if (animMode === "attack") {
+        const at = ((t % 0.88) + 0.88) % 0.88;
+        if (at >= 0.20 && at <= 0.38) {
+          drawDustCluster(shadowX - dirSignSh * 18 * scale, shadowY, (at - 0.20) / 0.18, 1.15, -dirSignSh);
+        }
+      }
+    }
 
     sorted.forEach((pt) => {
       const img = state.rigEditor.partImgs.get(`${p.id}:${pt.file}`);
@@ -2573,6 +3479,108 @@ Unity / UE 提示：
       }
       ctx.restore();
     });
+
+    // 独立挂点武器 + 挥砍残影弧 / 射击枪口闪光预览
+    {
+      const byIdForFx = new Map(parts.map((x) => [x.id, x]));
+      const mirrorCxFx = effOx + anchorCenterX * scale;
+      const fxToCanvasX = (worldX) => {
+        const raw = effOx + worldX * scale;
+        return flipX ? (2 * mirrorCxFx - raw) : raw;
+      };
+      const fxToCanvasY = (worldY) => effOy + worldY * scale;
+      const wpnSlot = (rig.slots || []).find((s) => s.name === "weapon_slot");
+      let handX = null, handY = null;
+      if (wpnSlot) {
+        const slotPar = byIdForFx.get(wpnSlot.parent_id);
+        const slotPXf = slotPar ? xforms.get(slotPar.id) : null;
+        const slotPOff = slotPar ? explodeOffset(slotPar) : { dx: 0, dy: 0 };
+        const [swx, swy] = slotPXf ? applyMat2D(slotPXf.S, wpnSlot.pos_x, wpnSlot.pos_y) : [wpnSlot.pos_x, wpnSlot.pos_y];
+        handX = fxToCanvasX(swx + slotPOff.dx);
+        handY = fxToCanvasY(swy + slotPOff.dy);
+      }
+      const frontArmPt = parts.find((pt) => {
+        const xf = xforms.get(pt.id);
+        return xf && xf.role === "arm_front_upper";
+      });
+      const hasLowerArmsFx = parts.some((pt) => {
+        const xf = xforms.get(pt.id);
+        return xf && (xf.role === "arm_front_lower" || xf.role === "arm_back_lower");
+      });
+      const rawDir = facing === "side_left" ? -1 : 1;
+      const dirSign = rawDir * (flipX ? -1 : 1);
+
+      if (animMode === "attack" && !parts.some((pt) => (pt.symbol || "").trim() === "swap_weapon")) {
+        const rootXf = rootPt ? xforms.get(rootPt.id) : null;
+        const armXf = frontArmPt ? xforms.get(frontArmPt.id) : null;
+        const slashWX = armXf
+          ? armXf.worldPos[0] + rawDir * 0.16 * contentH
+          : (rootXf ? rootXf.worldPos[0] : anchorCenterX) + rawDir * 0.14 * contentH;
+        const slashWY = armXf
+          ? armXf.worldPos[1] + 0.16 * contentH
+          : (rootXf ? rootXf.worldPos[1] : 640) - 0.12 * contentH;
+        const anchorX = fxToCanvasX(slashWX);
+        const anchorY = fxToCanvasY(slashWY);
+        const wepOv = activeBuild && activeBuild.overrides ? activeBuild.overrides[`${activeView}:swap_weapon`] : null;
+        const wepImg = wepOv ? state.rigEditor.buildImgs.get(`${p.id}:${wepOv.file}`) : null;
+        const cycT = ((t % 0.88) + 0.88) % 0.88;
+        drawDecoupledWeaponAttackFX(ctx, {
+          anchorX,
+          anchorY,
+          handX,
+          handY,
+          dir: dirSign,
+          scale,
+          t,
+          animMode,
+          weaponImg: wepImg,
+          isHitstop: cycT >= 0.24 && cycT <= 0.31,
+          hasLowerArms: hasLowerArmsFx,
+        });
+      } else if (animMode === "attack_ranged") {
+        const cycT = ((t % 0.62) + 0.62) % 0.62;
+        if (cycT >= 0.11 && cycT <= 0.24) {
+          let fx = handX, fy = handY;
+          if (fx == null && frontArmPt) {
+            const armXf = xforms.get(frontArmPt.id);
+            if (armXf) {
+              fx = fxToCanvasX(armXf.worldPos[0] + rawDir * 0.20 * contentH);
+              fy = fxToCanvasY(armXf.worldPos[1] + 0.02 * contentH);
+            }
+          }
+          if (fx != null && fy != null) {
+            const mx = fx + dirSign * 14 * scale;
+            const ringP = Math.min(1, Math.max(0, (cycT - 0.11) / 0.13));
+            ctx.save();
+            ctx.translate(mx, fy);
+            ctx.strokeStyle = `rgba(240, 236, 224, ${(0.55 * (1 - ringP)).toFixed(3)})`;
+            ctx.lineWidth = Math.max(1.2, (3.2 * (1 - ringP * 0.6)) * scale);
+            ctx.beginPath();
+            ctx.ellipse(dirSign * ringP * 16 * scale, 0, (10 + ringP * 20) * scale, (16 + ringP * 26) * scale, 0, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.restore();
+            if (cycT <= 0.19) {
+              const pf = 1 - (cycT - 0.11) / 0.08;
+              const br = (20 + 24 * pf) * scale;
+              ctx.save();
+              ctx.translate(mx, fy);
+              ctx.globalAlpha = Math.max(0, Math.min(1, pf * 1.1));
+              ctx.fillStyle = "#fff5b8";
+              ctx.beginPath();
+              for (let i = 0; i < 8; i++) {
+                const ang = (i * Math.PI) / 4;
+                const r = i % 2 === 0 ? br : br * 0.28;
+                if (i === 0) ctx.moveTo(Math.cos(ang) * r, Math.sin(ang) * r);
+                else ctx.lineTo(Math.cos(ang) * r, Math.sin(ang) * r);
+              }
+              ctx.closePath();
+              ctx.fill();
+              ctx.restore();
+            }
+          }
+        }
+      }
+    }
 
     if (state.rigEditor.playtest && state.rigEditor.playtest.enabled) {
       ctx.save();
@@ -2817,6 +3825,9 @@ Unity / UE 提示：
   }
 
   function wireRigEvents() {
+    if ($("rigSplitStrategy")) {
+      $("rigSplitStrategy").onchange = () => updateRigStrategySummary();
+    }
     document.querySelectorAll(".rig-view-tab").forEach((btn) => {
       btn.onclick = async () => {
         const p = state.currentProject;
@@ -3062,13 +4073,17 @@ Unity / UE 提示：
     }
     ["rigPromptPreset", "rigPromptStyle", "rigPromptBackdrop", "rigFacing", "rigPromptUseRef", "rigPromptIncludeWeapon"].forEach((id) => {
       if ($(id)) {
-        $(id).onchange = () => refreshRigPartsPrompt(false).catch(() => {});
+        $(id).onchange = () => {
+          if (id === "rigFacing") updateRigStrategySummary();
+          refreshRigPartsPrompt(false).catch(() => {});
+        };
       }
     });
     if ($("btnRigSwitchConnected")) {
       $("btnRigSwitchConnected").onclick = () => {
         if ($("rigSliceMode")) $("rigSliceMode").value = "hybrid";
         if ($("rigSplitStrategy")) $("rigSplitStrategy").value = "connected";
+        updateRigStrategySummary();
         if ($("rigSheetInput")) $("rigSheetInput").scrollIntoView({ behavior: "smooth", block: "center" });
         toast("已切换到「AI+纯色切片 + 仅平铺图连通域切片」，请上传 Google 生成的拆件图！");
       };
@@ -3173,33 +4188,79 @@ Unity / UE 提示：
         renderRigPresets();
       };
     }
-    const buildPresetBody = (name, presetId = null) => {
+    const buildPresetBody = (name, presetId = null, opts = {}) => {
       const rig = state.currentProject && state.currentProject.rig;
+      const isEmpty = Boolean(opts.empty);
+      const chosenMode = opts.rig_mode || getActiveRigMode(rig);
+      const chosenFacing = opts.facing || (rig && rig.facing) || ($("rigFacing") ? $("rigFacing").value : "side_right");
       return {
         name,
         preset_id: presetId,
-        rig_mode: getActiveRigMode(rig),
-        facing: (rig && rig.facing) || ($("rigFacing") ? $("rigFacing").value : "side_right"),
-        parts: (rig && rig.parts) || [],
-        slots: (rig && rig.slots) || [],
-        bones: (rig && rig.skinned_mesh && rig.skinned_mesh.bones) || [],
+        rig_mode: chosenMode,
+        facing: chosenFacing,
+        parts: isEmpty ? [] : ((rig && rig.parts) || []),
+        slots: isEmpty ? [] : ((rig && rig.slots) || []),
+        bones: isEmpty ? [] : ((rig && rig.skinned_mesh && rig.skinned_mesh.bones) || []),
       };
     };
-    if ($("btnRigSavePreset")) {
-      $("btnRigSavePreset").onclick = async () => {
+    const autoPresetName = (p, facing, mode, isEmpty) => {
+      const fMap = { front: "正面", back: "背面", side_right: "右视", side_left: "左视" };
+      const mMap = { parts: "刚体", skinned_mesh: "软蒙皮" };
+      const count = ((p.rig && p.rig.presets) || []).length + 1;
+      return `${p.name || "角色"}_${fMap[facing] || "右视"}_${mMap[mode] || "刚体"}${isEmpty ? "_空" : ""}_${count}`;
+    };
+    if ($("btnRigCreateEmptyPreset")) {
+      $("btnRigCreateEmptyPreset").onclick = async () => {
         const p = state.currentProject;
         if (!p || !p.rig) return;
-        const count = ((p.rig.presets || []).length) + 1;
-        const name = window.prompt("请输入方案名称：", `${p.name || "角色"} 方案 ${count}`);
-        if (!name || !name.trim()) return;
+        const chosenFacing = $("rigNewPresetFacing") ? $("rigNewPresetFacing").value : "side_right";
+        const chosenMode = $("rigNewPresetMode") ? $("rigNewPresetMode").value : "parts";
+        const rawName = $("rigNewPresetName") ? $("rigNewPresetName").value.trim() : "";
+        const name = rawName || autoPresetName(p, chosenFacing, chosenMode, true);
         try {
           const res = await api(`/api/projects/${encodeURIComponent(p.id)}/rig/presets`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(buildPresetBody(name.trim())),
+            body: JSON.stringify(buildPresetBody(name, null, { empty: true, facing: chosenFacing, rig_mode: chosenMode })),
+          });
+          // Save and immediately load into canvas so facing/mode switch takes effect right away
+          const loadRes = await api(`/api/projects/${encodeURIComponent(p.id)}/rig/presets/${encodeURIComponent(res.preset.id)}/load`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ rig_mode: chosenMode }),
+          });
+          state.currentProject = loadRes.project;
+          state.rigEditor.selectedPresetId = res.preset.id;
+          state.rigEditor.partImgs.clear();
+          state.rigEditor.meshImg = null;
+          state.rigEditor.meshImgKey = "";
+          state.rigEditor.testRotations = {};
+          if ($("rigNewPresetName")) $("rigNewPresetName").value = "";
+          if ($("rigFacing")) $("rigFacing").value = chosenFacing;
+          renderRigEditor();
+          toast(`已新建并切换到空方案「${res.preset.name}」`);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+    }
+    if ($("btnRigSavePreset")) {
+      $("btnRigSavePreset").onclick = async () => {
+        const p = state.currentProject;
+        if (!p || !p.rig) return;
+        const chosenFacing = $("rigNewPresetFacing") ? $("rigNewPresetFacing").value : ((p.rig && p.rig.facing) || "side_right");
+        const chosenMode = $("rigNewPresetMode") ? $("rigNewPresetMode").value : getActiveRigMode(p.rig);
+        const rawName = $("rigNewPresetName") ? $("rigNewPresetName").value.trim() : "";
+        const name = rawName || autoPresetName(p, chosenFacing, chosenMode, false);
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(p.id)}/rig/presets`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(buildPresetBody(name, null, { facing: chosenFacing, rig_mode: chosenMode })),
           });
           state.currentProject = res.project;
           state.rigEditor.selectedPresetId = res.preset.id;
+          if ($("rigNewPresetName")) $("rigNewPresetName").value = "";
           renderRigEditor();
           toast(`已保存方案「${res.preset.name}」`);
         } catch (err) {
@@ -3234,9 +4295,12 @@ Unity / UE 提示：
         const p = state.currentProject;
         const pid = state.rigEditor.selectedPresetId;
         if (!p || !pid) return;
+        const chosenMode = $("rigPresetLoadMode") ? $("rigPresetLoadMode").value : "";
         try {
           const res = await api(`/api/projects/${encodeURIComponent(p.id)}/rig/presets/${encodeURIComponent(pid)}/load`, {
             method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ rig_mode: chosenMode || null }),
           });
           state.currentProject = res.project;
           state.rigEditor.partImgs.clear();
@@ -3251,7 +4315,9 @@ Unity / UE 提示：
           if ($("rigZoomSlider")) $("rigZoomSlider").value = "1.0";
           closeRigPartMaskEditor();
           renderRigEditor();
-          toast(`已加载方案「${res.preset.name}」`);
+          const activeMode = (res.rig && res.rig.rig_mode) === "skinned_mesh" ? "软蒙皮" : "刚体拆件";
+          const isEmpty = res.rig && !(res.rig.parts && res.rig.parts.length) && !(res.rig.skinned_mesh && res.rig.skinned_mesh.bones && res.rig.skinned_mesh.bones.length);
+          toast(`已加载方案「${res.preset.name}」（${activeMode}${isEmpty ? " · 空方案" : ""}）`);
         } catch (err) {
           toast(err.message, true);
         }
@@ -3732,6 +4798,7 @@ Unity / UE 提示：
       }
     }
     renderGameAssets();
+    renderWorkflowChrome(state.activeTab);
   }
 
   function renderGameAssets() {
@@ -4013,6 +5080,14 @@ Unity / UE 提示：
     } else {
       await selectProject(state.projects[0].id);
     }
+    let initialTab = "step1";
+    try {
+      const hashTab = (window.location.hash || "").replace(/^#/, "");
+      const savedTab = localStorage.getItem("sf.activeTab") || "";
+      if (TAB_META[hashTab]) initialTab = hashTab;
+      else if (TAB_META[savedTab]) initialTab = savedTab;
+    } catch (_) {}
+    switchTab(initialTab);
     requestAnimationFrame(animationTick);
   }
 

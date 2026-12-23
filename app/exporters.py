@@ -445,9 +445,27 @@ def _compute_bone_length_and_angle(
     return 28.0, math.pi / 2.0
 
 
-def _format_float_anim_track(track_idx: int, node_prop_path: str, times: list[float], values: list[float]) -> list[str]:
+def _format_transitions(times: list[float], transitions: list[float] | None) -> str:
+    if transitions is None or len(transitions) != len(times):
+        return ", ".join("1" for _ in times)
+    out: list[str] = []
+    for tr in transitions:
+        s = f"{float(tr):.2f}".rstrip("0").rstrip(".")
+        if s in ("", "-0"):
+            s = "0"
+        out.append(s)
+    return ", ".join(out)
+
+
+def _format_float_anim_track(
+    track_idx: int,
+    node_prop_path: str,
+    times: list[float],
+    values: list[float],
+    transitions: list[float] | None = None,
+) -> list[str]:
     t_str = ", ".join(f"{t:.3f}".rstrip("0").rstrip(".") if t != 0 else "0" for t in times)
-    tr_str = ", ".join("1" for _ in times)
+    tr_str = _format_transitions(times, transitions)
     v_str = ", ".join(f"{v:.4f}" for v in values)
     return [
         f'tracks/{track_idx}/type = "value"',
@@ -470,9 +488,10 @@ def _format_vec2_anim_track(
     node_prop_path: str,
     times: list[float],
     values: list[tuple[float, float]],
+    transitions: list[float] | None = None,
 ) -> list[str]:
     t_str = ", ".join(f"{t:.3f}".rstrip("0").rstrip(".") if t != 0 else "0" for t in times)
-    tr_str = ", ".join("1" for _ in times)
+    tr_str = _format_transitions(times, transitions)
     v_str = ", ".join(f"Vector2({vx:.2f}, {vy:.2f})" for vx, vy in values)
     return [
         f'tracks/{track_idx}/type = "value"',
@@ -503,6 +522,9 @@ def _generate_rig_animation_subresources(
     h_ref = max(60.0, float(char_height or 400.0))
     sfx = f"_{id_suffix}" if id_suffix else ""
     lib_id = f"AnimationLibrary_{id_suffix}" if id_suffix else "AnimationLibrary_main"
+    has_lower_legs = any(br["role"] in ("leg_l_lower", "leg_r_lower") for br in bone_records)
+    has_lower_arms = any(br["role"] in ("arm_front_lower", "arm_back_lower") for br in bone_records)
+    scale_paths = ["Skeleton2D:scale", "Polygon2D:scale"] if is_skinned_mesh else ["Skeleton2D:scale"]
     lines: list[str] = []
 
     # 1. RESET
@@ -511,25 +533,44 @@ def _generate_rig_animation_subresources(
         'length = 0.001',
     ])
     t_idx = 0
+    for sp_path in scale_paths:
+        lines.extend(_format_vec2_anim_track(t_idx, sp_path, [0.0], [(1.0, 1.0)]))
+        t_idx += 1
     for br in bone_records:
+        role = br["role"]
         if br["is_root"]:
             rx, ry = br["rel_pos"]
             lines.extend(_format_vec2_anim_track(t_idx, f'{br["scene_path"]}:position', [0.0], [(rx, ry)]))
+            t_idx += 1
+        elif role == "head":
+            rx, ry = br["rel_pos"]
+            lines.extend(_format_vec2_anim_track(t_idx, f'{br["scene_path"]}:position', [0.0], [(rx, ry)]))
+            t_idx += 1
+        elif role in ("leg_l_upper", "leg_r_upper") and not has_lower_legs and not is_skinned_mesh:
+            rx, ry = br["rel_pos"]
+            lines.extend(_format_vec2_anim_track(t_idx, f'{br["scene_path"]}:position', [0.0], [(rx, ry)]))
+            t_idx += 1
+            lines.extend(_format_vec2_anim_track(t_idx, f'{br["scene_path"]}:scale', [0.0], [(1.0, 1.0)]))
             t_idx += 1
         lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', [0.0], [0.0]))
         t_idx += 1
     lines.append("")
 
-    # 2. idle (1.2s loop)
+    # 2. idle (1.0s loop — asymmetric breathing squash-stretch + secondary head bob/squash)
     lines.extend([
         f'[sub_resource type="Animation" id="Animation_idle{sfx}"]',
         'resource_name = "idle"',
-        'length = 1.2',
+        'length = 1.0',
         'loop_mode = 1',
     ])
     t_idx = 0
-    idle_t = [0.0, 0.3, 0.6, 0.9, 1.2]
-    bob = -0.010 * h_ref
+    idle_t = [0.0, 0.24, 0.56, 0.80, 1.0]
+    idle_tr = [0.45, -2.0, 2.0, 0.45, 1.0]
+    idle_smooth_tr = [-2.0, -2.0, -2.0, -2.0, 1.0]
+    idle_scale = [(0.985, 1.018), (1.005, 0.996), (1.030, 0.970), (1.005, 0.996), (0.985, 1.018)]
+    for sp_path in scale_paths:
+        lines.extend(_format_vec2_anim_track(t_idx, sp_path, idle_t, idle_scale, idle_tr))
+        t_idx += 1
     for br in bone_records:
         role = br["role"]
         if br["is_root"]:
@@ -539,46 +580,103 @@ def _generate_rig_animation_subresources(
                     t_idx,
                     f'{br["scene_path"]}:position',
                     idle_t,
-                    [(rx, ry), (rx, ry + bob * 0.5), (rx, ry + bob), (rx, ry + bob * 0.5), (rx, ry)],
+                    [
+                        (rx, ry - 0.008 * h_ref),
+                        (rx, ry - 0.002 * h_ref),
+                        (rx, ry + 0.006 * h_ref),
+                        (rx, ry - 0.002 * h_ref),
+                        (rx, ry - 0.008 * h_ref),
+                    ],
+                    idle_tr,
                 )
             )
             t_idx += 1
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', idle_t, [0.0, 0.012 * dir_sign, 0.02 * dir_sign, 0.012 * dir_sign, 0.0]))
+            r_idle = (
+                [-0.016, 0.0, 0.016, 0.0, -0.016]
+                if is_cardinal_fb
+                else [-0.012 * dir_sign, 0.006 * dir_sign, 0.020 * dir_sign, 0.006 * dir_sign, -0.012 * dir_sign]
+            )
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', idle_t, r_idle, idle_tr))
             t_idx += 1
         elif role == "chest":
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', idle_t, [0.0, -0.02 * dir_sign, -0.035 * dir_sign, -0.02 * dir_sign, 0.0]))
+            c_idle = (
+                [0.016, 0.0, -0.016, 0.0, 0.016]
+                if is_cardinal_fb
+                else [0.016 * dir_sign, -0.008 * dir_sign, -0.028 * dir_sign, -0.008 * dir_sign, 0.016 * dir_sign]
+            )
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', idle_t, c_idle, idle_tr))
             t_idx += 1
         elif role == "head":
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', idle_t, [0.0, 0.025 * dir_sign, 0.045 * dir_sign, 0.025 * dir_sign, 0.0]))
+            rx, ry = br["rel_pos"]
+            lines.extend(
+                _format_vec2_anim_track(
+                    t_idx,
+                    f'{br["scene_path"]}:position',
+                    idle_t,
+                    [
+                        (rx, ry - 0.006 * h_ref),
+                        (rx, ry),
+                        (rx, ry + 0.007 * h_ref),
+                        (rx, ry),
+                        (rx, ry - 0.006 * h_ref),
+                    ],
+                    idle_smooth_tr,
+                )
+            )
+            t_idx += 1
+            h_idle = (
+                [-0.020, -0.026, 0.020, 0.026, -0.020]
+                if is_cardinal_fb
+                else [-0.022 * dir_sign, -0.028 * dir_sign, 0.028 * dir_sign, 0.036 * dir_sign, -0.022 * dir_sign]
+            )
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', idle_t, h_idle, idle_smooth_tr))
             t_idx += 1
         elif role in ("arm_front_upper", "arm_back_upper"):
-            s = 1.0 if "front" in role else -0.8
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', idle_t, [0.0, 0.04 * s, 0.07 * s, 0.04 * s, 0.0]))
+            if not has_lower_arms and not is_cardinal_fb:
+                bias = (-0.08 if "front" in role else 0.06) * dir_sign
+                sway = (0.06 if "front" in role else -0.05) * dir_sign
+                vals = [bias - sway * 0.6, bias + sway * 0.2, bias + sway, bias + sway * 0.3, bias - sway * 0.6]
+            else:
+                s = 1.0 if "front" in role else (-1.0 if is_cardinal_fb else -0.8)
+                vals = [-0.07 * s, 0.02 * s, 0.07 * s, 0.02 * s, -0.07 * s]
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', idle_t, vals, idle_smooth_tr))
             t_idx += 1
         elif role in ("arm_front_lower", "arm_back_lower"):
-            vals = (
-                [-0.06 * dir_sign, -0.12 * dir_sign, -0.16 * dir_sign, -0.10 * dir_sign, -0.06 * dir_sign]
-                if is_skinned_mesh
-                else [-0.10 * dir_sign, -0.18 * dir_sign, -0.24 * dir_sign, -0.16 * dir_sign, -0.10 * dir_sign]
-            )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', idle_t, vals))
+            if is_cardinal_fb:
+                s = 1.0 if "front" in role else -1.0
+                vals = [-0.04 * s, 0.04 * s, 0.09 * s, 0.04 * s, -0.04 * s]
+            else:
+                vals = (
+                    [-0.06 * dir_sign, -0.12 * dir_sign, -0.16 * dir_sign, -0.10 * dir_sign, -0.06 * dir_sign]
+                    if is_skinned_mesh
+                    else [-0.10 * dir_sign, -0.16 * dir_sign, -0.22 * dir_sign, -0.14 * dir_sign, -0.10 * dir_sign]
+                )
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', idle_t, vals, idle_smooth_tr))
             t_idx += 1
         elif role in ("cape", "tail"):
-            amp = 0.14 if role == "tail" else 0.11
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', idle_t, [0.0, amp * 0.55 * dir_sign, amp * dir_sign, -amp * 0.45 * dir_sign, 0.0]))
+            amp = 0.20 if role == "tail" else 0.14
+            vals = [-amp * 0.45 * dir_sign, -amp * 0.25 * dir_sign, amp * 0.75 * dir_sign, amp * 0.90 * dir_sign, -amp * 0.45 * dir_sign]
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', idle_t, vals, idle_smooth_tr))
             t_idx += 1
     lines.append("")
 
-    # 3. walk (0.8s loop — Don't Starve paper waddle for front/back, stride for side)
+    # 3. walk (0.50s bouncy Cult of the Lamb trot + fake knee-lift on single-segment legs)
     lines.extend([
         f'[sub_resource type="Animation" id="Animation_walk{sfx}"]',
         'resource_name = "walk"',
-        'length = 0.8',
+        'length = 0.50',
         'loop_mode = 1',
     ])
     t_idx = 0
-    walk_t = [0.0, 0.2, 0.4, 0.6, 0.8]
-    bounce = (-0.028 if is_cardinal_fb else -0.020) * h_ref
+    walk_t = [0.0, 0.125, 0.25, 0.375, 0.50]
+    bounce_tr = [2.2, 0.45, 2.2, 0.45, 1.0]
+    smooth_tr = [-2.0, -2.0, -2.0, -2.0, 1.0]
+    walk_scale = [(0.965, 1.038), (1.045, 0.955), (0.965, 1.038), (1.045, 0.955), (0.965, 1.038)]
+    for sp_path in scale_paths:
+        lines.extend(_format_vec2_anim_track(t_idx, sp_path, walk_t, walk_scale, bounce_tr))
+        t_idx += 1
+    bounce = (-0.038 if is_cardinal_fb else -0.032) * h_ref
+    contact_dy = 0.003 * h_ref
     for br in bone_records:
         role = br["role"]
         if br["is_root"]:
@@ -588,33 +686,73 @@ def _generate_rig_animation_subresources(
                     t_idx,
                     f'{br["scene_path"]}:position',
                     walk_t,
-                    [(rx, ry + bounce), (rx, ry), (rx, ry + bounce), (rx, ry), (rx, ry + bounce)],
+                    [(rx, ry + bounce), (rx, ry + contact_dy), (rx, ry + bounce), (rx, ry + contact_dy), (rx, ry + bounce)],
+                    bounce_tr,
                 )
             )
             t_idx += 1
             r_vals = (
                 [-0.075, 0.0, 0.075, 0.0, -0.075]
                 if is_cardinal_fb
-                else [0.04 * dir_sign, 0.07 * dir_sign, 0.04 * dir_sign, 0.07 * dir_sign, 0.04 * dir_sign]
+                else [0.035 * dir_sign, 0.075 * dir_sign, 0.035 * dir_sign, 0.075 * dir_sign, 0.035 * dir_sign]
             )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, r_vals))
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, r_vals, smooth_tr))
             t_idx += 1
         elif role == "chest":
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, [0.03 * dir_sign, -0.02 * dir_sign, 0.03 * dir_sign, -0.02 * dir_sign, 0.03 * dir_sign]))
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, [0.025 * dir_sign, -0.02 * dir_sign, 0.025 * dir_sign, -0.02 * dir_sign, 0.025 * dir_sign], smooth_tr))
             t_idx += 1
         elif role == "head":
-            h_vals = [0.05, 0.0, -0.05, 0.0, 0.05] if is_cardinal_fb else [-0.03 * dir_sign, 0.03 * dir_sign, -0.03 * dir_sign, 0.03 * dir_sign, -0.03 * dir_sign]
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, h_vals))
-            t_idx += 1
-        elif role == "leg_l_upper":
-            vals = (
-                [-0.14, 0.0, 0.16, 0.0, -0.14] if is_cardinal_fb else (
-                    [0.0, 0.20 * dir_sign, -0.04 * dir_sign, -0.22 * dir_sign, 0.0]
-                    if is_skinned_mesh
-                    else [0.0, 0.28 * dir_sign, -0.06 * dir_sign, -0.30 * dir_sign, 0.0]
+            rx, ry = br["rel_pos"]
+            lines.extend(
+                _format_vec2_anim_track(
+                    t_idx,
+                    f'{br["scene_path"]}:position',
+                    walk_t,
+                    [
+                        (rx, ry - 0.008 * h_ref),
+                        (rx, ry + 0.009 * h_ref),
+                        (rx, ry - 0.008 * h_ref),
+                        (rx, ry + 0.009 * h_ref),
+                        (rx, ry - 0.008 * h_ref),
+                    ],
+                    smooth_tr,
                 )
             )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals))
+            t_idx += 1
+            h_vals = [0.05, -0.015, -0.05, 0.015, 0.05] if is_cardinal_fb else [-0.045 * dir_sign, 0.025 * dir_sign, -0.045 * dir_sign, 0.025 * dir_sign, -0.045 * dir_sign]
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, h_vals, smooth_tr))
+            t_idx += 1
+        elif role == "leg_l_upper":
+            if is_cardinal_fb:
+                vals = [-0.20, 0.0, 0.20, 0.0, -0.20]
+            elif is_skinned_mesh:
+                vals = [0.0, 0.20 * dir_sign, -0.04 * dir_sign, -0.22 * dir_sign, 0.0]
+            elif not has_lower_legs:
+                rx, ry = br["rel_pos"]
+                lines.extend(
+                    _format_vec2_anim_track(
+                        t_idx,
+                        f'{br["scene_path"]}:position',
+                        walk_t,
+                        [(rx, ry), (rx, ry - 0.006 * h_ref), (rx, ry - 0.022 * h_ref), (rx, ry), (rx, ry)],
+                        smooth_tr,
+                    )
+                )
+                t_idx += 1
+                lines.extend(
+                    _format_vec2_anim_track(
+                        t_idx,
+                        f'{br["scene_path"]}:scale',
+                        walk_t,
+                        [(1.0, 1.0), (1.01, 0.97), (1.02, 0.92), (1.0, 1.0), (1.0, 1.0)],
+                        smooth_tr,
+                    )
+                )
+                t_idx += 1
+                vals = [0.03 * dir_sign, 0.36 * dir_sign, -0.07 * dir_sign, -0.38 * dir_sign, 0.03 * dir_sign]
+            else:
+                vals = [0.0, 0.28 * dir_sign, -0.06 * dir_sign, -0.30 * dir_sign, 0.0]
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals, smooth_tr))
             t_idx += 1
         elif role == "leg_l_lower":
             vals = (
@@ -622,17 +760,39 @@ def _generate_rig_animation_subresources(
                 if is_skinned_mesh
                 else [0.04 * dir_sign, 0.18 * dir_sign, 0.46 * dir_sign, 0.06 * dir_sign, 0.04 * dir_sign]
             )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals))
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals, smooth_tr))
             t_idx += 1
         elif role == "leg_r_upper":
-            vals = (
-                [0.16, 0.0, -0.14, 0.0, 0.16] if is_cardinal_fb else (
-                    [-0.04 * dir_sign, -0.22 * dir_sign, 0.0, 0.20 * dir_sign, -0.04 * dir_sign]
-                    if is_skinned_mesh
-                    else [-0.06 * dir_sign, -0.30 * dir_sign, 0.0, 0.28 * dir_sign, -0.06 * dir_sign]
+            if is_cardinal_fb:
+                vals = [0.20, 0.0, -0.20, 0.0, 0.20]
+            elif is_skinned_mesh:
+                vals = [-0.04 * dir_sign, -0.22 * dir_sign, 0.0, 0.20 * dir_sign, -0.04 * dir_sign]
+            elif not has_lower_legs:
+                rx, ry = br["rel_pos"]
+                lines.extend(
+                    _format_vec2_anim_track(
+                        t_idx,
+                        f'{br["scene_path"]}:position',
+                        walk_t,
+                        [(rx, ry - 0.022 * h_ref), (rx, ry), (rx, ry), (rx, ry - 0.006 * h_ref), (rx, ry - 0.022 * h_ref)],
+                        smooth_tr,
+                    )
                 )
-            )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals))
+                t_idx += 1
+                lines.extend(
+                    _format_vec2_anim_track(
+                        t_idx,
+                        f'{br["scene_path"]}:scale',
+                        walk_t,
+                        [(1.02, 0.92), (1.0, 1.0), (1.0, 1.0), (1.01, 0.97), (1.02, 0.92)],
+                        smooth_tr,
+                    )
+                )
+                t_idx += 1
+                vals = [-0.07 * dir_sign, -0.38 * dir_sign, 0.03 * dir_sign, 0.36 * dir_sign, -0.07 * dir_sign]
+            else:
+                vals = [-0.06 * dir_sign, -0.30 * dir_sign, 0.0, 0.28 * dir_sign, -0.06 * dir_sign]
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals, smooth_tr))
             t_idx += 1
         elif role == "leg_r_lower":
             vals = (
@@ -640,11 +800,18 @@ def _generate_rig_animation_subresources(
                 if is_skinned_mesh
                 else [0.46 * dir_sign, 0.06 * dir_sign, 0.04 * dir_sign, 0.18 * dir_sign, 0.46 * dir_sign]
             )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals))
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals, smooth_tr))
             t_idx += 1
         elif role == "arm_front_upper":
-            vals = [0.16, 0.0, -0.16, 0.0, 0.16] if is_cardinal_fb else ([0.0, -0.20 * dir_sign, 0.0, 0.18 * dir_sign, 0.0] if is_skinned_mesh else [0.0, -0.32 * dir_sign, 0.0, 0.30 * dir_sign, 0.0])
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals))
+            if is_cardinal_fb:
+                vals = [0.20, 0.0, -0.20, 0.0, 0.20]
+            elif is_skinned_mesh:
+                vals = [0.0, -0.20 * dir_sign, 0.0, 0.18 * dir_sign, 0.0]
+            elif not has_lower_arms:
+                vals = [-0.06 * dir_sign, -0.44 * dir_sign, -0.06 * dir_sign, 0.36 * dir_sign, -0.06 * dir_sign]
+            else:
+                vals = [0.0, -0.32 * dir_sign, 0.0, 0.30 * dir_sign, 0.0]
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals, smooth_tr))
             t_idx += 1
         elif role == "arm_front_lower":
             vals = (
@@ -652,11 +819,18 @@ def _generate_rig_animation_subresources(
                 if is_skinned_mesh
                 else [-0.36 * dir_sign, -0.68 * dir_sign, -0.24 * dir_sign, -0.10 * dir_sign, -0.36 * dir_sign]
             )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals))
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals, smooth_tr))
             t_idx += 1
         elif role == "arm_back_upper":
-            vals = [-0.16, 0.0, 0.16, 0.0, -0.16] if is_cardinal_fb else ([0.0, 0.18 * dir_sign, 0.0, -0.20 * dir_sign, 0.0] if is_skinned_mesh else [0.0, 0.30 * dir_sign, 0.0, -0.32 * dir_sign, 0.0])
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals))
+            if is_cardinal_fb:
+                vals = [-0.20, 0.0, 0.20, 0.0, -0.20]
+            elif is_skinned_mesh:
+                vals = [0.0, 0.18 * dir_sign, 0.0, -0.20 * dir_sign, 0.0]
+            elif not has_lower_arms:
+                vals = [-0.06 * dir_sign, 0.36 * dir_sign, -0.06 * dir_sign, -0.44 * dir_sign, -0.06 * dir_sign]
+            else:
+                vals = [0.0, 0.30 * dir_sign, 0.0, -0.32 * dir_sign, 0.0]
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals, smooth_tr))
             t_idx += 1
         elif role == "arm_back_lower":
             vals = (
@@ -664,19 +838,19 @@ def _generate_rig_animation_subresources(
                 if is_skinned_mesh
                 else [-0.24 * dir_sign, -0.10 * dir_sign, -0.36 * dir_sign, -0.68 * dir_sign, -0.24 * dir_sign]
             )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals))
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals, smooth_tr))
             t_idx += 1
         elif role in ("cape", "tail"):
             vals = (
-                [0.08 * dir_sign, 0.20 * dir_sign, -0.10 * dir_sign, 0.20 * dir_sign, 0.08 * dir_sign]
+                [0.16 * dir_sign, -0.09 * dir_sign, 0.16 * dir_sign, -0.09 * dir_sign, 0.16 * dir_sign]
                 if is_skinned_mesh
-                else [0.14 * dir_sign, 0.26 * dir_sign, -0.16 * dir_sign, 0.26 * dir_sign, 0.14 * dir_sign]
+                else [0.22 * dir_sign, -0.12 * dir_sign, 0.22 * dir_sign, -0.12 * dir_sign, 0.22 * dir_sign]
             )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals))
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', walk_t, vals, smooth_tr))
             t_idx += 1
     lines.append("")
 
-    # 4. attack (0.64s one-shot melee: elbow whip overhead cleave + grounded combat lunge)
+    # 4. attack (0.64s one-shot melee: squash windup -> snap whip cleave -> hitstop squash -> grounded lunge)
     lines.extend([
         f'[sub_resource type="Animation" id="Animation_attack{sfx}"]',
         'resource_name = "attack"',
@@ -685,6 +859,11 @@ def _generate_rig_animation_subresources(
     ])
     t_idx = 0
     atk_t = [0.0, 0.10, 0.18, 0.23, 0.29, 0.40, 0.64]
+    atk_tr = [0.5, 0.4, 0.25, 0.35, 0.45, 0.45, 1.0]
+    atk_scale = [(1.0, 1.0), (1.055, 0.945), (1.08, 0.92), (0.94, 1.06), (1.09, 0.92), (1.04, 0.96), (1.0, 1.0)]
+    for sp_path in scale_paths:
+        lines.extend(_format_vec2_anim_track(t_idx, sp_path, atk_t, atk_scale, atk_tr))
+        t_idx += 1
     front_leg_up = "leg_l_upper" if facing == "side_left" else "leg_r_upper"
     front_leg_low = "leg_l_lower" if facing == "side_left" else "leg_r_lower"
     back_leg_up = "leg_r_upper" if facing == "side_left" else "leg_l_upper"
@@ -693,7 +872,21 @@ def _generate_rig_animation_subresources(
         role = br["role"]
         if br["is_root"]:
             rx, ry = br["rel_pos"]
-            if is_skinned_mesh:
+            if is_cardinal_fb:
+                # Front/back attack: centered wind-up rise -> heavy downward slam dip -> recover (no sideways lunge)
+                dy_lift = -0.022 * h_ref if not is_skinned_mesh else -0.014 * h_ref
+                dy_slam = 0.040 * h_ref if not is_skinned_mesh else 0.026 * h_ref
+                pos_vals = [
+                    (rx, ry),
+                    (rx, ry + dy_lift * 0.6),
+                    (rx, ry + dy_lift),
+                    (rx, ry + dy_slam * 0.7),
+                    (rx, ry + dy_slam),
+                    (rx, ry + dy_slam * 0.75),
+                    (rx, ry),
+                ]
+                rot_vals = [0.0, -0.05, -0.08, 0.06, 0.09, 0.05, 0.0]
+            elif is_skinned_mesh:
                 pos_vals = [
                     (rx, ry),
                     (rx - 0.010 * h_ref * dir_sign, ry + 0.008 * h_ref),
@@ -715,101 +908,142 @@ def _generate_rig_animation_subresources(
                     (rx, ry),
                 ]
                 rot_vals = [0.0, -0.06 * dir_sign, -0.12 * dir_sign, 0.07 * dir_sign, 0.17 * dir_sign, 0.14 * dir_sign, 0.0]
-            lines.extend(_format_vec2_anim_track(t_idx, f'{br["scene_path"]}:position', atk_t, pos_vals))
+            lines.extend(_format_vec2_anim_track(t_idx, f'{br["scene_path"]}:position', atk_t, pos_vals, atk_tr))
             t_idx += 1
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, rot_vals))
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, rot_vals, atk_tr))
             t_idx += 1
         elif role == "chest":
-            vals = (
-                [0.0, -0.05 * dir_sign, -0.10 * dir_sign, 0.07 * dir_sign, 0.15 * dir_sign, 0.12 * dir_sign, 0.0]
-                if is_skinned_mesh
-                else [0.0, -0.06 * dir_sign, -0.12 * dir_sign, 0.09 * dir_sign, 0.18 * dir_sign, 0.15 * dir_sign, 0.0]
-            )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals))
+            if is_cardinal_fb:
+                vals = [0.0, -0.06, -0.10, 0.08, 0.12, 0.08, 0.0]
+            else:
+                vals = (
+                    [0.0, -0.05 * dir_sign, -0.10 * dir_sign, 0.07 * dir_sign, 0.15 * dir_sign, 0.12 * dir_sign, 0.0]
+                    if is_skinned_mesh
+                    else [0.0, -0.06 * dir_sign, -0.12 * dir_sign, 0.09 * dir_sign, 0.18 * dir_sign, 0.15 * dir_sign, 0.0]
+                )
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals, atk_tr))
             t_idx += 1
         elif role == "head":
-            vals = (
-                [0.0, 0.04 * dir_sign, 0.08 * dir_sign, -0.04 * dir_sign, -0.12 * dir_sign, -0.10 * dir_sign, 0.0]
-                if is_skinned_mesh
-                else [0.0, 0.05 * dir_sign, 0.10 * dir_sign, -0.05 * dir_sign, -0.15 * dir_sign, -0.12 * dir_sign, 0.0]
-            )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals))
+            if is_cardinal_fb:
+                vals = [0.0, 0.04, 0.07, -0.05, -0.09, -0.06, 0.0]
+            else:
+                vals = (
+                    [0.0, 0.04 * dir_sign, 0.08 * dir_sign, -0.04 * dir_sign, -0.12 * dir_sign, -0.10 * dir_sign, 0.0]
+                    if is_skinned_mesh
+                    else [0.0, 0.05 * dir_sign, 0.10 * dir_sign, -0.05 * dir_sign, -0.15 * dir_sign, -0.12 * dir_sign, 0.0]
+                )
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals, atk_tr))
             t_idx += 1
         elif role == "arm_front_upper":
-            vals = (
-                [0.0, -0.60 * dir_sign, -1.25 * dir_sign, -0.78 * dir_sign, -0.28 * dir_sign, -0.18 * dir_sign, 0.0]
-                if is_skinned_mesh
-                else [0.0, -1.15 * dir_sign, -2.85 * dir_sign, -1.80 * dir_sign, -1.05 * dir_sign, -0.50 * dir_sign, 0.0]
-            )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals))
+            if is_cardinal_fb:
+                # Raise weapon arm overhead then sweep across torso
+                vals = [0.0, -1.05, -2.25, -0.60, 0.65, 0.40, 0.0] if not is_skinned_mesh else [0.0, -0.60, -1.15, -0.35, 0.35, 0.20, 0.0]
+            elif not has_lower_arms and not is_skinned_mesh:
+                # Single-segment arm: pull back behind hip -> whip forward (no face clipping)
+                vals = [0.0, 0.55 * dir_sign, 0.88 * dir_sign, -0.35 * dir_sign, -1.30 * dir_sign, -1.05 * dir_sign, 0.0]
+            else:
+                vals = (
+                    [0.0, -0.60 * dir_sign, -1.25 * dir_sign, -0.78 * dir_sign, -0.28 * dir_sign, -0.18 * dir_sign, 0.0]
+                    if is_skinned_mesh
+                    else [0.0, -1.15 * dir_sign, -2.85 * dir_sign, -1.80 * dir_sign, -1.05 * dir_sign, -0.50 * dir_sign, 0.0]
+                )
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals, atk_tr))
             t_idx += 1
         elif role == "arm_front_lower":
-            vals = (
-                [0.0, -0.62 * dir_sign, -0.78 * dir_sign, -0.48 * dir_sign, -0.04 * dir_sign, -0.32 * dir_sign, 0.0]
-                if is_skinned_mesh
-                else [0.0, -1.15 * dir_sign, -1.10 * dir_sign, -0.82 * dir_sign, -0.05 * dir_sign, -0.56 * dir_sign, 0.0]
-            )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals))
+            if is_cardinal_fb:
+                vals = [0.0, -0.70, -0.95, -0.35, 0.20, -0.10, 0.0] if not is_skinned_mesh else [0.0, -0.45, -0.65, -0.25, 0.12, -0.08, 0.0]
+            else:
+                vals = (
+                    [0.0, -0.62 * dir_sign, -0.78 * dir_sign, -0.48 * dir_sign, -0.04 * dir_sign, -0.32 * dir_sign, 0.0]
+                    if is_skinned_mesh
+                    else [0.0, -1.15 * dir_sign, -1.10 * dir_sign, -0.82 * dir_sign, -0.05 * dir_sign, -0.56 * dir_sign, 0.0]
+                )
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals, atk_tr))
             t_idx += 1
         elif role == "arm_back_upper":
-            vals = (
-                [0.0, -0.12 * dir_sign, -0.22 * dir_sign, 0.15 * dir_sign, 0.36 * dir_sign, 0.30 * dir_sign, 0.0]
-                if is_skinned_mesh
-                else [0.0, -0.25 * dir_sign, -0.45 * dir_sign, 0.25 * dir_sign, 0.68 * dir_sign, 0.56 * dir_sign, 0.0]
-            )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals))
+            if is_cardinal_fb:
+                vals = [0.0, 0.28, 0.45, 0.15, -0.20, -0.10, 0.0] if not is_skinned_mesh else [0.0, 0.16, 0.28, 0.10, -0.12, -0.06, 0.0]
+            elif not has_lower_arms and not is_skinned_mesh:
+                vals = [0.0, -0.45 * dir_sign, -0.65 * dir_sign, 0.25 * dir_sign, 0.65 * dir_sign, 0.50 * dir_sign, 0.0]
+            else:
+                vals = (
+                    [0.0, -0.12 * dir_sign, -0.22 * dir_sign, 0.15 * dir_sign, 0.36 * dir_sign, 0.30 * dir_sign, 0.0]
+                    if is_skinned_mesh
+                    else [0.0, -0.25 * dir_sign, -0.45 * dir_sign, 0.25 * dir_sign, 0.68 * dir_sign, 0.56 * dir_sign, 0.0]
+                )
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals, atk_tr))
             t_idx += 1
         elif role == "arm_back_lower":
-            vals = (
-                [0.0, -0.36 * dir_sign, -0.58 * dir_sign, -0.24 * dir_sign, -0.10 * dir_sign, -0.30 * dir_sign, 0.0]
-                if is_skinned_mesh
-                else [0.0, -0.70 * dir_sign, -1.05 * dir_sign, -0.45 * dir_sign, -0.20 * dir_sign, -0.55 * dir_sign, 0.0]
-            )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals))
+            if is_cardinal_fb:
+                vals = [0.0, 0.22, 0.35, 0.10, -0.15, -0.08, 0.0]
+            else:
+                vals = (
+                    [0.0, -0.36 * dir_sign, -0.58 * dir_sign, -0.24 * dir_sign, -0.10 * dir_sign, -0.30 * dir_sign, 0.0]
+                    if is_skinned_mesh
+                    else [0.0, -0.70 * dir_sign, -1.05 * dir_sign, -0.45 * dir_sign, -0.20 * dir_sign, -0.55 * dir_sign, 0.0]
+                )
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals, atk_tr))
             t_idx += 1
         elif role == front_leg_up:
-            vals = (
-                [0.0, -0.08 * dir_sign, -0.14 * dir_sign, -0.26 * dir_sign, -0.34 * dir_sign, -0.30 * dir_sign, 0.0]
-                if is_skinned_mesh
-                else [0.0, -0.14 * dir_sign, -0.24 * dir_sign, -0.44 * dir_sign, -0.56 * dir_sign, -0.50 * dir_sign, 0.0]
-            )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals))
+            if is_cardinal_fb:
+                # Symmetric braced stance instead of sideways scissor lunge
+                vals = [0.0, 0.05, 0.08, -0.12, -0.16, -0.10, 0.0]
+            elif not has_lower_legs and not is_skinned_mesh:
+                vals = [0.0, -0.12 * dir_sign, -0.22 * dir_sign, -0.40 * dir_sign, -0.52 * dir_sign, -0.46 * dir_sign, 0.0]
+            else:
+                vals = (
+                    [0.0, -0.08 * dir_sign, -0.14 * dir_sign, -0.26 * dir_sign, -0.34 * dir_sign, -0.30 * dir_sign, 0.0]
+                    if is_skinned_mesh
+                    else [0.0, -0.14 * dir_sign, -0.24 * dir_sign, -0.44 * dir_sign, -0.56 * dir_sign, -0.50 * dir_sign, 0.0]
+                )
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals, atk_tr))
             t_idx += 1
         elif role == front_leg_low:
-            vals = (
-                [0.0, 0.14 * dir_sign, 0.22 * dir_sign, 0.26 * dir_sign, 0.30 * dir_sign, 0.28 * dir_sign, 0.0]
-                if is_skinned_mesh
-                else [0.0, 0.22 * dir_sign, 0.36 * dir_sign, 0.42 * dir_sign, 0.48 * dir_sign, 0.44 * dir_sign, 0.0]
-            )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals))
+            if is_cardinal_fb:
+                vals = [0.0, -0.04, -0.06, 0.08, 0.12, 0.08, 0.0]
+            else:
+                vals = (
+                    [0.0, 0.14 * dir_sign, 0.22 * dir_sign, 0.26 * dir_sign, 0.30 * dir_sign, 0.28 * dir_sign, 0.0]
+                    if is_skinned_mesh
+                    else [0.0, 0.22 * dir_sign, 0.36 * dir_sign, 0.42 * dir_sign, 0.48 * dir_sign, 0.44 * dir_sign, 0.0]
+                )
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals, atk_tr))
             t_idx += 1
         elif role == back_leg_up:
-            vals = (
-                [0.0, 0.08 * dir_sign, 0.14 * dir_sign, 0.18 * dir_sign, 0.22 * dir_sign, 0.20 * dir_sign, 0.0]
-                if is_skinned_mesh
-                else [0.0, 0.12 * dir_sign, 0.20 * dir_sign, 0.25 * dir_sign, 0.30 * dir_sign, 0.28 * dir_sign, 0.0]
-            )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals))
+            if is_cardinal_fb:
+                vals = [0.0, -0.05, -0.08, 0.12, 0.16, 0.10, 0.0]
+            elif not has_lower_legs and not is_skinned_mesh:
+                vals = [0.0, 0.12 * dir_sign, 0.20 * dir_sign, 0.32 * dir_sign, 0.40 * dir_sign, 0.34 * dir_sign, 0.0]
+            else:
+                vals = (
+                    [0.0, 0.08 * dir_sign, 0.14 * dir_sign, 0.18 * dir_sign, 0.22 * dir_sign, 0.20 * dir_sign, 0.0]
+                    if is_skinned_mesh
+                    else [0.0, 0.12 * dir_sign, 0.20 * dir_sign, 0.25 * dir_sign, 0.30 * dir_sign, 0.28 * dir_sign, 0.0]
+                )
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals, atk_tr))
             t_idx += 1
         elif role == back_leg_low:
-            vals = (
-                [0.0, 0.10 * dir_sign, 0.16 * dir_sign, 0.10 * dir_sign, 0.08 * dir_sign, 0.10 * dir_sign, 0.0]
-                if is_skinned_mesh
-                else [0.0, 0.16 * dir_sign, 0.26 * dir_sign, 0.14 * dir_sign, 0.10 * dir_sign, 0.12 * dir_sign, 0.0]
-            )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals))
+            if is_cardinal_fb:
+                vals = [0.0, 0.04, 0.06, -0.08, -0.12, -0.08, 0.0]
+            else:
+                vals = (
+                    [0.0, 0.10 * dir_sign, 0.16 * dir_sign, 0.10 * dir_sign, 0.08 * dir_sign, 0.10 * dir_sign, 0.0]
+                    if is_skinned_mesh
+                    else [0.0, 0.16 * dir_sign, 0.26 * dir_sign, 0.14 * dir_sign, 0.10 * dir_sign, 0.12 * dir_sign, 0.0]
+                )
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals, atk_tr))
             t_idx += 1
         elif role in ("cape", "tail"):
             vals = (
-                [0.0, -0.05 * dir_sign, -0.10 * dir_sign, 0.18 * dir_sign, 0.34 * dir_sign, 0.28 * dir_sign, 0.0]
+                [0.0, -0.08 * dir_sign, -0.16 * dir_sign, 0.26 * dir_sign, 0.44 * dir_sign, 0.36 * dir_sign, 0.0]
                 if is_skinned_mesh
-                else [0.0, -0.08 * dir_sign, -0.15 * dir_sign, 0.28 * dir_sign, 0.54 * dir_sign, 0.44 * dir_sign, 0.0]
+                else [0.0, -0.18 * dir_sign, -0.34 * dir_sign, 0.40 * dir_sign, 0.72 * dir_sign, 0.58 * dir_sign, 0.0]
             )
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals))
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', atk_t, vals, atk_tr))
             t_idx += 1
     lines.append("")
 
-    # 5. attack_ranged (0.42s one-shot ranged recoil: raise weapon -> fire kickback -> recover)
+    # 5. attack_ranged (0.42s one-shot ranged recoil: raise weapon -> fire squash kickback -> recover)
     lines.extend([
         f'[sub_resource type="Animation" id="Animation_attack_ranged{sfx}"]',
         'resource_name = "attack_ranged"',
@@ -817,49 +1051,54 @@ def _generate_rig_animation_subresources(
         'loop_mode = 0',
     ])
     t_idx = 0
-    rng_t = [0.0, 0.07, 0.13, 0.22, 0.42]
+    rng_t = [0.0, 0.07, 0.13, 0.24, 0.42]
+    rng_tr = [0.45, 0.25, 0.45, 0.45, 1.0]
+    rng_scale = [(1.0, 1.0), (0.975, 1.025), (1.065, 0.935), (0.99, 1.01), (1.0, 1.0)]
+    for sp_path in scale_paths:
+        lines.extend(_format_vec2_anim_track(t_idx, sp_path, rng_t, rng_scale, rng_tr))
+        t_idx += 1
     for br in bone_records:
         role = br["role"]
         if br["is_root"]:
             rx, ry = br["rel_pos"]
             pos_vals = (
-                [(rx, ry), (rx + 0.006 * h_ref * dir_sign, ry + 0.006 * h_ref), (rx - 0.022 * h_ref * dir_sign, ry + 0.012 * h_ref), (rx - 0.012 * h_ref * dir_sign, ry + 0.008 * h_ref), (rx, ry)]
+                [(rx, ry), (rx, ry - 0.006 * h_ref), (rx, ry + 0.016 * h_ref), (rx, ry + 0.006 * h_ref), (rx, ry)]
                 if is_cardinal_fb else
-                [(rx, ry), (rx + 0.010 * h_ref * dir_sign, ry + 0.008 * h_ref), (rx - 0.036 * h_ref * dir_sign, ry + 0.016 * h_ref), (rx - 0.020 * h_ref * dir_sign, ry + 0.010 * h_ref), (rx, ry)]
+                [(rx, ry), (rx + 0.010 * h_ref * dir_sign, ry + 0.004 * h_ref), (rx - 0.038 * h_ref * dir_sign, ry + 0.014 * h_ref), (rx - 0.016 * h_ref * dir_sign, ry + 0.006 * h_ref), (rx, ry)]
             )
-            rot_vals = [0.0, 0.03 * dir_sign, -0.10 * dir_sign, -0.05 * dir_sign, 0.0]
-            lines.extend(_format_vec2_anim_track(t_idx, f'{br["scene_path"]}:position', rng_t, pos_vals))
+            rot_vals = [0.0, -0.02, 0.04, 0.015, 0.0] if is_cardinal_fb else [0.0, 0.03 * dir_sign, -0.10 * dir_sign, -0.04 * dir_sign, 0.0]
+            lines.extend(_format_vec2_anim_track(t_idx, f'{br["scene_path"]}:position', rng_t, pos_vals, rng_tr))
             t_idx += 1
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, rot_vals))
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, rot_vals, rng_tr))
             t_idx += 1
         elif role == "chest":
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, 0.04 * dir_sign, -0.11 * dir_sign, -0.06 * dir_sign, 0.0]))
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, 0.04 * dir_sign, -0.10 * dir_sign, -0.04 * dir_sign, 0.0], rng_tr))
             t_idx += 1
         elif role == "head":
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, -0.03 * dir_sign, 0.08 * dir_sign, 0.04 * dir_sign, 0.0]))
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, -0.03 * dir_sign, 0.08 * dir_sign, 0.03 * dir_sign, 0.0], rng_tr))
             t_idx += 1
         elif role == "arm_front_upper":
             aim_a = -0.65 if is_cardinal_fb else -1.22
-            kick_a = -0.95 if is_cardinal_fb else -1.56
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, aim_a * dir_sign, kick_a * dir_sign, (aim_a - 0.12) * dir_sign, 0.0]))
+            kick_a = -0.98 if is_cardinal_fb else -1.58
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, aim_a * dir_sign, kick_a * dir_sign, (aim_a - 0.12) * dir_sign, 0.0], rng_tr))
             t_idx += 1
         elif role == "arm_front_lower":
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, -0.18 * dir_sign, -0.45 * dir_sign, -0.22 * dir_sign, 0.0]))
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, -0.18 * dir_sign, -0.45 * dir_sign, -0.22 * dir_sign, 0.0], rng_tr))
             t_idx += 1
         elif role == "arm_back_upper":
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, -0.55 * dir_sign, -0.78 * dir_sign, -0.48 * dir_sign, 0.0]))
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, -0.55 * dir_sign, -0.78 * dir_sign, -0.48 * dir_sign, 0.0], rng_tr))
             t_idx += 1
         elif role == "arm_back_lower":
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, -0.42 * dir_sign, -0.60 * dir_sign, -0.35 * dir_sign, 0.0]))
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, -0.42 * dir_sign, -0.60 * dir_sign, -0.35 * dir_sign, 0.0], rng_tr))
             t_idx += 1
         elif role == front_leg_up:
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, -0.08 * dir_sign, -0.16 * dir_sign, -0.10 * dir_sign, 0.0]))
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, -0.08 * dir_sign, -0.18 * dir_sign, -0.10 * dir_sign, 0.0], rng_tr))
             t_idx += 1
         elif role == back_leg_up:
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, 0.10 * dir_sign, 0.22 * dir_sign, 0.14 * dir_sign, 0.0]))
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, 0.10 * dir_sign, 0.24 * dir_sign, 0.14 * dir_sign, 0.0], rng_tr))
             t_idx += 1
         elif role in ("cape", "tail"):
-            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, 0.06 * dir_sign, -0.28 * dir_sign, -0.14 * dir_sign, 0.0]))
+            lines.extend(_format_float_anim_track(t_idx, f'{br["scene_path"]}:rotation', rng_t, [0.0, 0.08 * dir_sign, -0.38 * dir_sign, -0.16 * dir_sign, 0.0], rng_tr))
             t_idx += 1
     lines.append("")
 
@@ -1096,7 +1335,7 @@ def generate_paperdoll_controller_gd(
     character_name: str,
     res_dir: str = "res://assets/rigs",
 ) -> str:
-    """Generate a Godot 4 Don't-Starve-style PaperDoll controller script (OverrideSymbol + 3-View Facing + Aim)."""
+    """Generate a Godot 4 Don't-Starve-style PaperDoll controller script (OverrideSymbol + 3-View Facing + Z-Order + Face Expressions + Counter-Flip + Aim)."""
     clean_res = res_dir.rstrip("/")
     return f'''extends Node2D
 ## {character_name} - Don't Starve style 3-View PaperDoll + OverrideSymbol controller (auto-generated by SpriteFlow Studio)
@@ -1104,6 +1343,49 @@ def generate_paperdoll_controller_gd(
 @export var builds_dir: String = "{clean_res}/builds"
 @export var paper_flip_enabled: bool = true
 @export var paper_flip_duration: float = 0.08
+## 朝向 -> symbol -> z_index，按需在 Inspector 里覆盖（如酒桶 back、尾巴 tail、主手武器 weapon）
+@export var z_order_table: Dictionary = {{
+\t"front": {{
+\t\t"tail": -3,
+\t\t"swap_back": -2,
+\t\t"torso": 0,
+\t\t"swap_body": 1,
+\t\t"head": 2,
+\t\t"swap_face": 3,
+\t\t"face": 3,
+\t\t"swap_hat": 4,
+\t\t"swap_weapon": 5,
+\t\t"swap_offhand": 2,
+\t}},
+\t"side": {{
+\t\t"tail": -2,
+\t\t"swap_back": -1,
+\t\t"torso": 0,
+\t\t"swap_body": 1,
+\t\t"head": 2,
+\t\t"swap_face": 3,
+\t\t"face": 3,
+\t\t"swap_hat": 4,
+\t\t"swap_weapon": 5,
+\t\t"swap_offhand": -1,
+\t}},
+\t"back": {{
+\t\t"swap_weapon": -2,
+\t\t"swap_offhand": -2,
+\t\t"swap_face": -3,
+\t\t"face": -3,
+\t\t"torso": 0,
+\t\t"swap_body": 1,
+\t\t"head": 2,
+\t\t"swap_hat": 3,
+\t\t"swap_back": 4,
+\t\t"tail": 5,
+\t}},
+}}
+## 水平翻转时保持不镜像的 symbol（如带文字/徽章的盾牌、酒壶或单边装饰）
+@export var counter_flip_symbols: PackedStringArray = PackedStringArray()
+## 独立表情贴图映射：表情名 -> Texture2D（作用于 symbol == "face" 的节点）
+@export var face_expressions: Dictionary = {{}}
 
 var current_view: String = "side"
 var current_flip_h: bool = false
@@ -1112,8 +1394,9 @@ var active_build_id: String = ""
 
 var _view_nodes: Dictionary = {{}}
 var _view_anims: Dictionary = {{}}
+var _view_face_anims: Dictionary = {{}}
 var _symbol_sprites: Dictionary = {{}} # key: "view:symbol" -> Array[Sprite2D]
-var _default_sprite_state: Dictionary = {{}} # sprite_id -> {{texture, offset, scale, rotation}}
+var _default_sprite_state: Dictionary = {{}} # sprite_id -> {{texture, offset, scale, rotation, visible, z_index}}
 var _aim_bones: Dictionary = {{}} # view -> Array[Bone2D]
 var _flip_tween: Tween = null
 
@@ -1126,6 +1409,7 @@ func _ready() -> void:
 func _index_hierarchy() -> void:
 \t_view_nodes.clear()
 \t_view_anims.clear()
+\t_view_face_anims.clear()
 \t_symbol_sprites.clear()
 \t_default_sprite_state.clear()
 \t_aim_bones.clear()
@@ -1137,6 +1421,9 @@ func _index_hierarchy() -> void:
 \t\t\tvar ap := vn.get_node_or_null("AnimationPlayer") as AnimationPlayer
 \t\t\tif ap != null:
 \t\t\t\t_view_anims[v_key] = ap
+\t\t\tvar fap := vn.get_node_or_null("FaceAnimPlayer") as AnimationPlayer
+\t\t\tif fap != null:
+\t\t\t\t_view_face_anims[v_key] = fap
 \t\t\t_scan_view_node(v_key, vn)
 
 \t# Fallback for single-view Skeleton2D scenes
@@ -1144,6 +1431,9 @@ func _index_hierarchy() -> void:
 \t\tvar ap_single := get_node_or_null("AnimationPlayer") as AnimationPlayer
 \t\tif ap_single != null:
 \t\t\t_view_anims["side"] = ap_single
+\t\tvar fap_single := get_node_or_null("FaceAnimPlayer") as AnimationPlayer
+\t\tif fap_single != null:
+\t\t\t_view_face_anims["side"] = fap_single
 \t\t_view_nodes["side"] = self
 \t\t_scan_view_node("side", self)
 
@@ -1159,6 +1449,8 @@ func _scan_view_node(view_key: String, root_node: Node) -> void:
 \t\t\t\t"offset": sp.offset,
 \t\t\t\t"scale": sp.scale,
 \t\t\t\t"rotation": sp.rotation,
+\t\t\t\t"visible": sp.visible,
+\t\t\t\t"z_index": sp.z_index,
 \t\t\t}}
 \t\t\tif sp.has_meta("symbol"):
 \t\t\t\tvar sym := str(sp.get_meta("symbol")).strip_edges()
@@ -1234,8 +1526,38 @@ func set_facing_name(view_name: String, flip_h: bool = false) -> void:
 \t\telse:
 \t\t\tactive_node.scale.x = target_sx
 
+\t_update_z_order(current_view)
+\t_apply_counter_flip(current_view, current_flip_h)
+
 \tif view_changed and not current_action.is_empty():
 \t\tplay_action(current_action)
+
+
+func _update_z_order(view_name: String) -> void:
+\tvar zmap: Dictionary = z_order_table.get(view_name, {{}})
+\tif zmap.is_empty():
+\t\treturn
+\tfor sym_key in zmap:
+\t\tvar k := "%s:%s" % [view_name, str(sym_key)]
+\t\tif not _symbol_sprites.has(k):
+\t\t\tcontinue
+\t\tvar target_z := int(zmap[sym_key])
+\t\tfor sp in _symbol_sprites[k]:
+\t\t\tif sp is Sprite2D:
+\t\t\t\t(sp as Sprite2D).z_as_relative = true
+\t\t\t\t(sp as Sprite2D).z_index = target_z
+
+
+func _apply_counter_flip(view_name: String, flip_h: bool) -> void:
+\tif counter_flip_symbols.is_empty():
+\t\treturn
+\tfor sym in counter_flip_symbols:
+\t\tvar k := "%s:%s" % [view_name, sym]
+\t\tif not _symbol_sprites.has(k):
+\t\t\tcontinue
+\t\tfor sp in _symbol_sprites[k]:
+\t\t\tif sp is Sprite2D:
+\t\t\t\t(sp as Sprite2D).flip_h = flip_h
 
 
 func play_action(action_name: String) -> void:
@@ -1245,6 +1567,22 @@ func play_action(action_name: String) -> void:
 \t\treturn
 \tif ap.has_animation(action_name) and ap.current_animation != action_name:
 \t\tap.play(action_name)
+
+
+func set_face_expression(expr_name: String) -> void:
+\tvar fap := _view_face_anims.get(current_view) as AnimationPlayer
+\tif fap != null and fap.has_animation(expr_name):
+\t\tfap.play(expr_name)
+\tif face_expressions.has(expr_name):
+\t\tvar tex := face_expressions[expr_name] as Texture2D
+\t\tif tex != null:
+\t\t\toverride_symbol("swap_face", tex)
+\t\t\toverride_symbol("face", tex)
+
+
+func reset_face_expression() -> void:
+\tclear_override_symbol("swap_face")
+\tclear_override_symbol("face")
 
 
 func set_aim_angle(local_rad: float) -> void:
@@ -1266,9 +1604,22 @@ func override_symbol(symbol: String, tex: Texture2D, offset_delta: Vector2 = Vec
 \t\t\tvar s := sp as Sprite2D
 \t\t\tvar st: Dictionary = _default_sprite_state.get(s.get_instance_id(), {{}})
 \t\t\ts.texture = tex
+\t\t\ts.visible = (tex != null)
 \t\t\ts.offset = Vector2(st.get("offset", Vector2.ZERO)) + offset_delta
 \t\t\ts.scale = Vector2(st.get("scale", Vector2.ONE)) * maxf(0.1, scale_mul)
 \t\t\ts.rotation = float(st.get("rotation", 0.0)) + deg_to_rad(rot_deg)
+
+
+func hide_symbol(symbol: String, view_filter: String = "") -> void:
+\tfor k in _symbol_sprites:
+\t\tvar parts: PackedStringArray = str(k).split(":")
+\t\tif parts.size() != 2 or parts[1] != symbol:
+\t\t\tcontinue
+\t\tif not view_filter.is_empty() and parts[0] != view_filter:
+\t\t\tcontinue
+\t\tfor sp in _symbol_sprites[k]:
+\t\t\tif sp is Sprite2D:
+\t\t\t\t(sp as Sprite2D).visible = false
 
 
 func clear_override_symbol(symbol: String) -> void:
@@ -1285,6 +1636,8 @@ func clear_override_symbol(symbol: String) -> void:
 \t\t\ts.offset = st["offset"]
 \t\t\ts.scale = st["scale"]
 \t\t\ts.rotation = st["rotation"]
+\t\t\ts.visible = bool(st.get("visible", true))
+\t\t\ts.z_index = int(st.get("z_index", 0))
 
 
 func clear_build() -> void:
@@ -1310,7 +1663,11 @@ func apply_build(build_id: String) -> bool:
 \tvar overrides: Dictionary = parsed.get("overrides", {{}})
 \tfor ok in overrides:
 \t\tvar ov: Dictionary = overrides[ok]
-\t\tvar tex_res := builds_dir.path_join(str(ov.get("file", "")))
+\t\tvar file_name := str(ov.get("file", "")).strip_edges()
+\t\tif file_name.is_empty():
+\t\t\thide_symbol(str(ov.get("symbol", "")), str(ov.get("view", "")))
+\t\t\tcontinue
+\t\tvar tex_res := builds_dir.path_join(file_name)
 \t\tvar tex := load(tex_res) as Texture2D
 \t\tif tex != null:
 \t\t\toverride_symbol(

@@ -1304,6 +1304,64 @@ class SpriteFlowPipelineTests(unittest.TestCase):
         self.assertIn("func override_symbol(", gd)
         self.assertIn("func apply_build(", gd)
 
+    def test_rig_squash_stretch_and_single_segment_limbs(self) -> None:
+        import re
+
+        # 7-part single-segment side-facing raccoon rig (no lower legs / lower arms)
+        parts_7 = [
+            {"id": "p0", "name": "head", "file": "p0.png", "width": 341, "height": 307, "pos_x": 520, "pos_y": 404, "pivot_x": 175.5, "pivot_y": 282, "parent_id": "p2", "z_index": 4},
+            {"id": "p1", "name": "arm_r", "file": "p1.png", "width": 79, "height": 250, "pos_x": 482, "pos_y": 458, "pivot_x": 51, "pivot_y": 25, "parent_id": "p2", "z_index": 5},
+            {"id": "p2", "name": "torso", "file": "p2.png", "width": 189, "height": 349, "pos_x": 520, "pos_y": 680, "pivot_x": 94.5, "pivot_y": 315, "parent_id": "", "z_index": 2},
+            {"id": "p3", "name": "arm_l", "file": "p3.png", "width": 116, "height": 226, "pos_x": 572, "pos_y": 456, "pivot_x": 26, "pivot_y": 23, "parent_id": "p2", "z_index": 0},
+            {"id": "p4", "name": "tail", "file": "p4.png", "width": 277, "height": 230, "pos_x": 462, "pos_y": 628, "pivot_x": 241, "pivot_y": 135, "parent_id": "p2", "z_index": -1},
+            {"id": "p5", "name": "leg_l", "file": "p5.png", "width": 103, "height": 235, "pos_x": 500, "pos_y": 668, "pivot_x": 37, "pivot_y": 24, "parent_id": "p2", "z_index": 0},
+            {"id": "p6", "name": "leg_r", "file": "p6.png", "width": 104, "height": 218, "pos_x": 548, "pos_y": 674, "pivot_x": 32, "pivot_y": 23, "parent_id": "p2", "z_index": 1},
+        ]
+        tscn = generate_godot_skeleton2d_tscn("Raccoon_7", parts_7, [], facing="side_right", include_animations=True)
+
+        m_steps = re.search(r"load_steps=(\d+)", tscn)
+        self.assertIsNotNone(m_steps)
+        expected_steps = tscn.count("[ext_resource ") + tscn.count("[sub_resource ") + 1
+        self.assertEqual(int(m_steps.group(1)), expected_steps)
+
+        reset_sec = tscn.split('id="Animation_RESET"')[1].split('id="Animation_idle"')[0]
+        idle_sec = tscn.split('id="Animation_idle"')[1].split('id="Animation_walk"')[0]
+        walk_sec = tscn.split('id="Animation_walk"')[1].split('id="Animation_attack"')[0]
+        atk_sec = tscn.split('id="Animation_attack"')[1].split('id="Animation_attack_ranged"')[0]
+        rng_sec = tscn.split('id="Animation_attack_ranged"')[1].split('id="AnimationLibrary_main"')[0]
+
+        for label, sec in (("RESET", reset_sec), ("idle", idle_sec), ("walk", walk_sec), ("attack", atk_sec), ("attack_ranged", rng_sec)):
+            self.assertIn('NodePath("Skeleton2D:scale")', sec, f"Missing Skeleton2D:scale in {label}")
+
+        # Verify non-linear easing transitions are emitted
+        self.assertIn("PackedFloat32Array(0.45, -2, 2, 0.45, 1)", idle_sec)
+        self.assertIn("0.25", atk_sec)
+
+        # Verify secondary head bob tracks exist WITHOUT head scale deformation (keeps face crisp)
+        for label, sec in (("RESET", reset_sec), ("idle", idle_sec), ("walk", walk_sec)):
+            self.assertIn("Bone_head:position", sec, f"Missing Bone_head:position in {label}")
+            self.assertNotIn("Bone_head:scale", sec, f"Unexpected Bone_head:scale warp in {label}")
+
+        # Verify single-segment walk cycle is snappy 0.50s bouncy trot with apex higher than contact
+        self.assertIn("length = 0.50", walk_sec)
+        m_walk_pos = re.search(r'Bone_torso:position"[\s\S]*?"values": \[([^\]]+)\]', walk_sec)
+        self.assertIsNotNone(m_walk_pos)
+        walk_ys = [float(m.group(1)) for m in re.finditer(r"Vector2\([^,]+,\s*([^)]+)\)", m_walk_pos.group(1))]
+        self.assertEqual(len(walk_ys), 5)
+        self.assertLess(walk_ys[0], walk_ys[1])
+
+        # Verify single-segment fake knee-lift position & scale tracks exist and are symmetric
+        for prop in ("Bone_leg_l:position", "Bone_leg_r:position", "Bone_leg_l:scale", "Bone_leg_r:scale"):
+            self.assertIn(prop, walk_sec, f"Missing {prop} in walk")
+
+        # Verify non-face-clipping back-pull -> forward-whip curve on single-segment arm_r
+        m_arm_r = re.search(r'Bone_arm_r:rotation"[\s\S]*?"values": \[([^\]]+)\]', atk_sec)
+        self.assertIsNotNone(m_arm_r)
+        arm_vals = [float(x.strip()) for x in m_arm_r.group(1).split(",")]
+        self.assertEqual(len(arm_vals), 7)
+        self.assertGreater(arm_vals[2], 0.0)
+        self.assertLess(arm_vals[4], -1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
